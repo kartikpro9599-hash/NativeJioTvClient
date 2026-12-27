@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -32,6 +33,7 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -81,6 +83,57 @@ import com.fenyx.jtv.ui.components.textStyle
 /** Deterministic two-state TV details view preventing automatic vertical scroll glitches. */
 internal enum class OttTvViewMode { HERO, RECOMMENDATIONS }
 
+/** Deterministic vertical focus targets for the TV hero details view. */
+internal enum class OttTvFocusTarget {
+    NONE,
+    MUTE,
+    AUDIO_CHIPS,
+    LAST_HERO_ACTION,
+    PRIMARY_ACTION,
+    MORE_LIKE_THIS,
+}
+
+/** Pure vertical focus-routing policy for TV hero details (keeps selectable audio chips reachable). */
+internal object OttTvFocusPolicy {
+    fun upFromActionRow(hasSelectableAudioChips: Boolean, muteVisible: Boolean): OttTvFocusTarget = when {
+        hasSelectableAudioChips -> OttTvFocusTarget.AUDIO_CHIPS
+        muteVisible -> OttTvFocusTarget.MUTE
+        else -> OttTvFocusTarget.NONE
+    }
+
+    fun upFromAudioChips(muteVisible: Boolean): OttTvFocusTarget =
+        if (muteVisible) OttTvFocusTarget.MUTE else OttTvFocusTarget.NONE
+
+    fun downFromAudioChips(): OttTvFocusTarget = OttTvFocusTarget.LAST_HERO_ACTION
+
+    fun downFromMute(
+        hasSelectableAudioChips: Boolean,
+        isDirectlyPlayable: Boolean,
+        hasRelated: Boolean,
+    ): OttTvFocusTarget = when {
+        hasSelectableAudioChips -> OttTvFocusTarget.AUDIO_CHIPS
+        isDirectlyPlayable -> OttTvFocusTarget.PRIMARY_ACTION
+        hasRelated -> OttTvFocusTarget.MORE_LIKE_THIS
+        else -> OttTvFocusTarget.NONE
+    }
+
+    /**
+     * Resolves an attached audio chip key for focus entry without touching a detached FocusRequester.
+     * Prefers the selected chip if composed, otherwise the first composed chip, else null.
+     */
+    fun resolveAudioChipFocusTarget(
+        chipCodes: List<String>,
+        selectedCode: String?,
+        attachedCodes: Set<String>,
+    ): String? {
+        if (chipCodes.isEmpty() || attachedCodes.isEmpty()) return null
+        if (selectedCode != null && selectedCode in attachedCodes && selectedCode in chipCodes) {
+            return selectedCode
+        }
+        return chipCodes.firstOrNull { it in attachedCodes }
+    }
+}
+
 /** Allocates ~90% of the TV viewport height to the cinematic hero (leaving ~10% for More Like This entry). */
 internal fun tvHeroHeightDp(viewportHeightDp: Float): Float =
     (viewportHeightDp * 0.90f).coerceAtLeast(360f)
@@ -103,6 +156,7 @@ internal val tvHeroHorizontalScrimStops: List<Pair<Float, Float>> = listOf(
  * - [OttTvViewMode.HERO]: fixed viewport Box (never scrolls; title/banner stay anchored at top).
  * - [OttTvViewMode.RECOMMENDATIONS]: opaque dark panel with a single More Like This heading and cards.
  */
+@OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
 @Composable
 internal fun OttTvDetailsLayout(
     item: OttCatalogItem,
@@ -135,6 +189,7 @@ internal fun OttTvDetailsLayout(
     muteFocusRequester: FocusRequester,
     backFocusRequester: FocusRequester,
     relatedRowFocusRequester: FocusRequester,
+    audioRowFocusRequester: FocusRequester = remember { FocusRequester() },
     onWatchNow: () -> Unit,
     onPlayFromBeginning: () -> Unit,
     onReplayTrailer: () -> Unit,
@@ -156,6 +211,18 @@ internal fun OttTvDetailsLayout(
     val hPad = 40.dp
     val hasCredits = directors.isNotEmpty() || cast.isNotEmpty()
     val hasRelated = relatedItems.isNotEmpty()
+    val hasAudioChips = verifiedLanguages.isNotEmpty()
+    val audioListState = remember(item.providerId, item.id) { LazyListState() }
+    val audioChipRequesters = remember(item.providerId, item.id) { mutableMapOf<String, FocusRequester>() }
+    val actionUpTarget = when (OttTvFocusPolicy.upFromActionRow(hasAudioChips, muteVisible)) {
+        OttTvFocusTarget.AUDIO_CHIPS -> audioRowFocusRequester
+        OttTvFocusTarget.MUTE -> muteFocusRequester
+        else -> FocusRequester.Cancel
+    }
+    val audioChipUpTarget = when (OttTvFocusPolicy.upFromAudioChips(muteVisible)) {
+        OttTvFocusTarget.MUTE -> muteFocusRequester
+        else -> FocusRequester.Cancel
+    }
     val showTrailerBtn = hasTrailer && (
         trailerUiState == TrailerUiState.IDLE ||
             trailerUiState == TrailerUiState.LOADING ||
@@ -416,10 +483,33 @@ internal fun OttTvDetailsLayout(
 
                         // Audio languages (parity with mobile info icon, wording & visibility gate)
                         Spacer(Modifier.height(9.dp))
-                        if (verifiedLanguages.isNotEmpty()) {
-                            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (hasAudioChips) {
+                            LazyRow(
+                                state = audioListState,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier
+                                    .focusRequester(audioRowFocusRequester)
+                                    .focusRestorer {
+                                        val targetCode = OttTvFocusPolicy.resolveAudioChipFocusTarget(
+                                            chipCodes = verifiedLanguages.map { it.code },
+                                            selectedCode = selectedAudioLang,
+                                            attachedCodes = audioChipRequesters.keys,
+                                        )
+                                        targetCode?.let { audioChipRequesters[it] } ?: FocusRequester.Default
+                                    }
+                                    .focusGroup(),
+                            ) {
                                 items(verifiedLanguages, key = { it.code }) { lang ->
                                     val isSelected = lang.code == selectedAudioLang
+                                    val chipRequester = remember(lang.code) { FocusRequester() }
+                                    DisposableEffect(lang.code, chipRequester) {
+                                        audioChipRequesters[lang.code] = chipRequester
+                                        onDispose {
+                                            if (audioChipRequesters[lang.code] === chipRequester) {
+                                                audioChipRequesters.remove(lang.code)
+                                            }
+                                        }
+                                    }
                                     val chipLabel = if (lang.isOriginal) {
                                         stringResource(R.string.ott_audio_original, lang.label)
                                     } else lang.label
@@ -428,7 +518,13 @@ internal fun OttTvDetailsLayout(
                                         container = if (isSelected) c.s2.copy(alpha = 0.92f) else c.s1.copy(alpha = 0.78f),
                                         focusedContainer = c.inv,
                                         shape = RoundedCornerShape(999.dp),
-                                        modifier = Modifier.heightIn(min = 32.dp),
+                                        modifier = Modifier
+                                            .heightIn(min = 32.dp)
+                                            .focusRequester(chipRequester)
+                                            .focusProperties {
+                                                up = audioChipUpTarget
+                                                down = lastHeroActionRequester
+                                            },
                                     ) { focused ->
                                         Row(
                                             Modifier
@@ -552,7 +648,7 @@ internal fun OttTvDetailsLayout(
                                         .focusRequester(watchFocusRequester)
                                         .onFocusChanged { if (it.hasFocus) lastHeroActionRequester = watchFocusRequester }
                                         .focusProperties {
-                                            up = if (muteVisible) muteFocusRequester else FocusRequester.Cancel
+                                            up = actionUpTarget
                                             down = downTarget
                                         },
                                 ) { focused ->
@@ -594,7 +690,7 @@ internal fun OttTvDetailsLayout(
                                     modifier = Modifier
                                         .heightIn(min = 44.dp)
                                         .focusProperties {
-                                            up = if (muteVisible) muteFocusRequester else FocusRequester.Cancel
+                                            up = actionUpTarget
                                             down = downTarget
                                         },
                                 ) { focused ->
@@ -620,7 +716,7 @@ internal fun OttTvDetailsLayout(
                                         .heightIn(min = 44.dp)
                                         .onFocusChanged { trailerBtnHadFocus = it.hasFocus }
                                         .focusProperties {
-                                            up = if (muteVisible) muteFocusRequester else FocusRequester.Cancel
+                                            up = actionUpTarget
                                             down = downTarget
                                         },
                                 ) { focused ->
@@ -656,7 +752,7 @@ internal fun OttTvDetailsLayout(
                                     .focusRequester(backFocusRequester)
                                     .onFocusChanged { if (it.hasFocus) lastHeroActionRequester = backFocusRequester }
                                     .focusProperties {
-                                        up = if (muteVisible) muteFocusRequester else FocusRequester.Cancel
+                                        up = actionUpTarget
                                         down = downTarget
                                     },
                             ) { focused ->

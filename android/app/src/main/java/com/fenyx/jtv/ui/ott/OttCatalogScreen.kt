@@ -1083,8 +1083,12 @@ private fun OttDetailsOverlay(
     val context = LocalContext.current
     val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
     val isTablet = Jtv.form == com.fenyx.jtv.theme.FormFactor.Tablet
+    val isLowRamDevice = remember(context) {
+        context.getSystemService(android.app.ActivityManager::class.java)?.isLowRamDevice == true
+    }
     val watchFocusRequester = remember { FocusRequester() }
     val muteFocusRequester = remember { FocusRequester() }
+    val audioRowFocusRequester = remember { FocusRequester() }
     val backFocusRequester = remember { FocusRequester() }
     val relatedRowFocusRequester = remember { FocusRequester() }
     val scrollState = rememberScrollState()
@@ -1101,12 +1105,12 @@ private fun OttDetailsOverlay(
     // Single-owner trailer player controller shared across title changes so <= 1 ExoPlayer can ever exist.
     var trailerState by remember { mutableStateOf(com.fenyx.jtv.data.OttTrailerController.TrailerPlaybackState()) }
     var activeNativePlayer by remember { mutableStateOf<androidx.media3.exoplayer.ExoPlayer?>(null) }
-    val trailerController = remember(context) {
+    val trailerController = remember(context, isLowRamDevice) {
         lateinit var ref: com.fenyx.jtv.data.OttTrailerController
         ref = com.fenyx.jtv.data.OttTrailerController(
             createPlayer = { url, onFirstFrame, onEnded, onError ->
                 val startMs = ref.consumePendingStartPositionMs()
-                val exo = androidx.media3.exoplayer.ExoPlayer.Builder(context).build()
+                val exo = createTrailerExoPlayer(context, isLowRamDevice)
                 val listener = object : androidx.media3.common.Player.Listener {
                     override fun onRenderedFirstFrame() = onFirstFrame()
                     override fun onPlaybackStateChanged(playbackState: Int) {
@@ -1166,13 +1170,22 @@ private fun OttDetailsOverlay(
     }
 
     // Inline trailer lifecycle state
+    var trailerReplayToken by remember(titleKey) { androidx.compose.runtime.mutableIntStateOf(0) }
+    var trailerRefreshAttempted by remember(titleKey) { mutableStateOf(false) }
+    var manualPlaybackActive by remember(titleKey) { mutableStateOf(false) }
+    var pendingManualTrailerStart by remember(titleKey) { mutableStateOf(false) }
+    var pendingTrailerMetaBaseline by remember(titleKey) { mutableStateOf<com.fenyx.jtv.data.OttContentMetadata?>(null) }
+    var muteHadFocus by remember { mutableStateOf(false) }
+
     var lifecycleStarted by remember { mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)) }
-    DisposableEffect(lifecycleOwner, trailerController) {
+    DisposableEffect(lifecycleOwner, trailerController, isLowRamDevice) {
         val obs = androidx.lifecycle.LifecycleEventObserver { _, _ ->
             val started = lifecycleOwner.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)
             lifecycleStarted = started
             if (!started) {
-                if (tv) trailerController.interruptAndRelease() else trailerController.release()
+                pendingManualTrailerStart = false
+                if (isLowRamDevice) manualPlaybackActive = false
+                if (tv && !isLowRamDevice) trailerController.interruptAndRelease() else trailerController.release()
             }
         }
         lifecycleOwner.lifecycle.addObserver(obs)
@@ -1199,43 +1212,100 @@ private fun OttDetailsOverlay(
             }
         }
     }
-    var trailerReplayToken by remember(titleKey) { androidx.compose.runtime.mutableIntStateOf(0) }
-    var trailerRefreshAttempted by remember(titleKey) { mutableStateOf(false) }
-    var muteHadFocus by remember { mutableStateOf(false) }
 
     fun releaseTrailerPlayer() {
+        pendingManualTrailerStart = false
+        manualPlaybackActive = false
         trailerController.release()
     }
 
     // If disk-cached metadata excluded the signed trailer URL but recorded hasTrailerHint=true,
-    // perform at most one metadata refresh after the 3s preview delay to get the in-memory URL.
-    LaunchedEffect(titleKey, trailerUrl, metadata?.hasTrailerHint, heroVisible, lifecycleStarted, launchingPlayback) {
-        if (trailerUrl != null) return@LaunchedEffect
-        if (metadata?.hasTrailerHint == true && !trailerRefreshAttempted && heroVisible && lifecycleStarted && !launchingPlayback) {
+    // perform at most one metadata refresh after the 3s preview delay on normal devices.
+    // Low-RAM devices skip this automatic refresh and resolve on demand when Watch Trailer is tapped.
+    LaunchedEffect(titleKey, trailerUrl, metadata?.hasTrailerHint, heroVisible, lifecycleStarted, launchingPlayback, isLowRamDevice) {
+        if (com.fenyx.jtv.data.OttContentMetadataRepository.shouldAutoRefreshMetadataForTrailer(
+                hasTrailerUrl = trailerUrl != null,
+                hasTrailerHint = metadata?.hasTrailerHint == true,
+                refreshAttempted = trailerRefreshAttempted,
+                isHeroVisible = heroVisible,
+                isLifecycleStarted = lifecycleStarted,
+                isLaunchingPlayback = launchingPlayback,
+                isLowRamDevice = isLowRamDevice,
+            )
+        ) {
             kotlinx.coroutines.delay(com.fenyx.jtv.data.OttContentMetadataRepository.TRAILER_AUTOPLAY_DELAY_MS)
             trailerRefreshAttempted = true
             onRefreshMetadataForTrailer()
         }
     }
 
-    val keepTrailerAlive = com.fenyx.jtv.data.OttContentMetadataRepository.shouldAutoplayTrailer(
+    // Complete an explicit low-RAM manual trailer request once on-demand metadata resolves a URL.
+    LaunchedEffect(titleKey, metadata, pendingManualTrailerStart, heroVisible, lifecycleStarted, launchingPlayback) {
+        if (!pendingManualTrailerStart) return@LaunchedEffect
+        if (!lifecycleStarted || launchingPlayback || (tv && !heroVisible)) {
+            pendingManualTrailerStart = false
+            return@LaunchedEffect
+        }
+        val url = trailerUrl
+        if (url != null) {
+            pendingManualTrailerStart = false
+            manualPlaybackActive = true
+            val token = trailerController.beginManualStart() ?: return@LaunchedEffect
+            trailerReplayToken = token
+            if (tv) {
+                trailerController.start(
+                    url = url,
+                    isManualReplay = true,
+                    replayToken = token,
+                    allowResumeInterrupted = false,
+                )
+            } else if (scrollState.value > 0) {
+                coroutineScope.launch { scrollState.animateScrollTo(0) }
+            }
+        } else if (metadata !== pendingTrailerMetaBaseline) {
+            pendingManualTrailerStart = false
+        } else {
+            kotlinx.coroutines.delay(com.fenyx.jtv.data.OttContentMetadataRepository.DEFAULT_TIMEOUT_MS + 1_000L)
+            pendingManualTrailerStart = false
+        }
+    }
+
+    val keepTrailerAlive = com.fenyx.jtv.data.OttContentMetadataRepository.shouldKeepTrailerAlive(
         hasTrailerUrl = trailerUrl != null,
         isHeroVisible = heroVisible,
         isLifecycleStarted = lifecycleStarted,
         isLaunchingPlayback = launchingPlayback,
         hasEnded = trailerState.ended,
         hasFailed = trailerState.failed,
+        isLowRamDevice = isLowRamDevice,
+        isManualRequest = manualPlaybackActive,
     )
 
     LaunchedEffect(titleKey, trailerUrl, keepTrailerAlive, trailerReplayToken) {
         if (!keepTrailerAlive || trailerUrl == null) {
-            if (tv) trailerController.interruptAndRelease() else trailerController.release()
+            if (isLowRamDevice && (!lifecycleStarted || launchingPlayback || (tv && !heroVisible) || trailerState.active)) {
+                manualPlaybackActive = false
+            }
+            if (tv && !isLowRamDevice) trailerController.interruptAndRelease() else trailerController.release()
             return@LaunchedEffect
         }
         val isManualReplay = trailerReplayToken > 0
-        val resumingInterrupted = tv && trailerState.interrupted && !trailerState.ended && !trailerState.failed
-        if (!isManualReplay && (trailerState.ended || trailerState.failed)) return@LaunchedEffect
-        if (!isManualReplay && !resumingInterrupted && trailerState.hasAutoplayed) return@LaunchedEffect
+        val resumingInterrupted = com.fenyx.jtv.data.OttContentMetadataRepository.shouldResumeInterruptedTrailer(
+            isTv = tv,
+            isInterrupted = trailerState.interrupted,
+            hasEnded = trailerState.ended,
+            hasFailed = trailerState.failed,
+            isLowRamDevice = isLowRamDevice,
+        )
+        if (!com.fenyx.jtv.data.OttContentMetadataRepository.shouldStartTrailerPlayback(
+                isKeepAliveEligible = keepTrailerAlive,
+                hasTrailerUrl = true,
+                alreadyPlayingThisToken = false,
+                isManualReplay = isManualReplay,
+                hasAutoplayed = trailerState.hasAutoplayed && !resumingInterrupted,
+                isLowRamDevice = isLowRamDevice,
+            )
+        ) return@LaunchedEffect
         if (com.fenyx.jtv.data.OttContentMetadataRepository.shouldDelayTrailerStart(isManualReplay, resumingInterrupted)) {
             kotlinx.coroutines.delay(com.fenyx.jtv.data.OttContentMetadataRepository.TRAILER_AUTOPLAY_DELAY_MS)
         }
@@ -1244,7 +1314,7 @@ private fun OttDetailsOverlay(
             url = trailerUrl,
             isManualReplay = isManualReplay,
             replayToken = trailerReplayToken,
-            allowResumeInterrupted = tv,
+            allowResumeInterrupted = tv && !isLowRamDevice,
         )
     }
 
@@ -1345,7 +1415,8 @@ private fun OttDetailsOverlay(
             )
             else -> stringResource(R.string.ott_watch_now)
         }
-        val showTrailerButton = trailerUrl != null && !trailerPlaying
+        val trailerAvailable = trailerUrl != null || (isLowRamDevice && metadata?.hasTrailerHint == true)
+        val showTrailerButton = trailerAvailable && !trailerPlaying
         val primaryBtn: @Composable (Modifier) -> Unit = { mod ->
             JtvClickable(
                 onClick = {
@@ -1447,30 +1518,71 @@ private fun OttDetailsOverlay(
             }
         }
         val trailerBtn: @Composable (Modifier) -> Unit = { mod ->
+            val trailerLoading = pendingManualTrailerStart
             JtvClickable(
                 onClick = {
-                    trailerController.prepareReplay()
-                    trailerReplayToken++
-                    if (scrollState.value > 0) {
-                        coroutineScope.launch { scrollState.animateScrollTo(0) }
+                    val url = trailerUrl
+                    if (url != null) {
+                        if (trailerState.active || pendingManualTrailerStart) return@JtvClickable
+                        manualPlaybackActive = true
+                        trailerController.prepareReplay()
+                        trailerReplayToken++
+                        if (scrollState.value > 0) {
+                            coroutineScope.launch { scrollState.animateScrollTo(0) }
+                        }
+                    } else if (isLowRamDevice && metadata?.hasTrailerHint == true && !pendingManualTrailerStart && !trailerState.active) {
+                        pendingTrailerMetaBaseline = metadata
+                        pendingManualTrailerStart = true
+                        trailerRefreshAttempted = true
+                        onRefreshMetadataForTrailer()
                     }
                 },
                 container = c.s2,
                 focusedContainer = c.inv,
                 modifier = mod.heightIn(min = 44.dp),
             ) { focused ->
-                Text(
-                    stringResource(if (trailerState.ended || trailerReplayToken > 0) R.string.ott_trailer_replay else R.string.ott_watch_trailer),
-                    style = textStyle(13.sp, FontWeight.SemiBold),
-                    color = if (focused) c.invTx else c.tx,
-                    maxLines = if (compact) 2 else 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.align(Alignment.Center).padding(horizontal = if (compact) 14.dp else 16.dp, vertical = 10.dp),
-                )
+                Row(
+                    Modifier.align(Alignment.Center).padding(horizontal = if (compact) 14.dp else 16.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    if (trailerLoading) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(14.dp),
+                            color = if (focused) c.invTx else c.tx,
+                            strokeWidth = 1.8.dp,
+                        )
+                    }
+                    Text(
+                        stringResource(
+                            when {
+                                trailerLoading -> R.string.common_loading
+                                trailerState.ended || trailerReplayToken > 0 -> R.string.ott_trailer_replay
+                                else -> R.string.ott_watch_trailer
+                            }
+                        ),
+                        style = textStyle(13.sp, FontWeight.SemiBold),
+                        color = if (focused) c.invTx else c.tx,
+                        maxLines = if (compact) 2 else 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
         }
         val muteButton: @Composable (Modifier) -> Unit = { mod ->
             val muteLabel = stringResource(if (trailerMuted) R.string.ott_trailer_unmute else R.string.ott_trailer_mute)
+            val tvMuteDownTarget = when (
+                OttTvFocusPolicy.downFromMute(
+                    hasSelectableAudioChips = verifiedLanguages.isNotEmpty(),
+                    isDirectlyPlayable = item.isDirectlyPlayable,
+                    hasRelated = relatedItems.isNotEmpty(),
+                )
+            ) {
+                OttTvFocusTarget.AUDIO_CHIPS -> audioRowFocusRequester
+                OttTvFocusTarget.PRIMARY_ACTION -> watchFocusRequester
+                OttTvFocusTarget.MORE_LIKE_THIS -> relatedRowFocusRequester
+                else -> FocusRequester.Cancel
+            }
             JtvClickable(
                 onClick = { trailerController.setMuted(!trailerMuted) },
                 container = Color.Black.copy(alpha = 0.58f),
@@ -1482,8 +1594,10 @@ private fun OttDetailsOverlay(
                     .onFocusChanged { muteHadFocus = it.hasFocus }
                     .focusProperties {
                         up = if (tv) FocusRequester.Cancel else backFocusRequester
-                        down = if (item.isDirectlyPlayable) watchFocusRequester
-                            else if (relatedItems.isNotEmpty()) relatedRowFocusRequester else FocusRequester.Cancel
+                        down = if (tv) {
+                            tvMuteDownTarget
+                        } else if (item.isDirectlyPlayable) watchFocusRequester
+                        else if (relatedItems.isNotEmpty()) relatedRowFocusRequester else FocusRequester.Cancel
                         left = FocusRequester.Cancel
                         right = FocusRequester.Cancel
                     },
@@ -1704,7 +1818,13 @@ private fun OttDetailsOverlay(
                 viewMode = tvViewMode,
                 onChangeViewMode = { next ->
                     if (next == OttTvViewMode.RECOMMENDATIONS) {
-                        trailerController.interruptAndRelease()
+                        pendingManualTrailerStart = false
+                        if (isLowRamDevice) {
+                            manualPlaybackActive = false
+                            trailerController.release()
+                        } else {
+                            trailerController.interruptAndRelease()
+                        }
                     }
                     tvViewMode = next
                 },
@@ -1712,8 +1832,12 @@ private fun OttDetailsOverlay(
                 trailerPlayer = activeNativePlayer,
                 bannerAlpha = tvBannerAlpha,
                 muteVisible = muteVisible,
-                hasTrailer = trailerUrl != null,
-                trailerUiState = trailerState.uiState,
+                hasTrailer = trailerAvailable,
+                trailerUiState = if (pendingManualTrailerStart && trailerState.uiState == com.fenyx.jtv.data.OttTrailerController.TrailerUiState.IDLE) {
+                    com.fenyx.jtv.data.OttTrailerController.TrailerUiState.LOADING
+                } else {
+                    trailerState.uiState
+                },
                 launchingPlayback = launchingPlayback,
                 isLoadingMetadata = isLoadingMetadata,
                 metadata = metadata,
@@ -1735,6 +1859,7 @@ private fun OttDetailsOverlay(
                 muteFocusRequester = muteFocusRequester,
                 backFocusRequester = backFocusRequester,
                 relatedRowFocusRequester = relatedRowFocusRequester,
+                audioRowFocusRequester = audioRowFocusRequester,
                 onWatchNow = {
                     if (!launchingPlayback) {
                         launchingPlayback = true
@@ -1750,16 +1875,24 @@ private fun OttDetailsOverlay(
                     }
                 },
                 onReplayTrailer = {
-                    val url = trailerUrl ?: return@OttTvDetailsLayout
-                    val token = trailerController.beginManualStart() ?: return@OttTvDetailsLayout
-                    // Updating replayToken cancels any pending 3s autoplay LaunchedEffect immediately.
-                    trailerReplayToken = token
-                    trailerController.start(
-                        url = url,
-                        isManualReplay = true,
-                        replayToken = token,
-                        allowResumeInterrupted = false,
-                    )
+                    val url = trailerUrl
+                    if (url != null) {
+                        val token = trailerController.beginManualStart() ?: return@OttTvDetailsLayout
+                        manualPlaybackActive = true
+                        // Updating replayToken cancels any pending 3s autoplay LaunchedEffect immediately.
+                        trailerReplayToken = token
+                        trailerController.start(
+                            url = url,
+                            isManualReplay = true,
+                            replayToken = token,
+                            allowResumeInterrupted = false,
+                        )
+                    } else if (isLowRamDevice && metadata?.hasTrailerHint == true && !pendingManualTrailerStart && !trailerState.active && !trailerState.ended) {
+                        pendingTrailerMetaBaseline = metadata
+                        pendingManualTrailerStart = true
+                        trailerRefreshAttempted = true
+                        onRefreshMetadataForTrailer()
+                    }
                 },
                 onSelectRelated = onSelectRelated,
                 onBack = {
@@ -2106,6 +2239,37 @@ private fun OttDetailsOverlay(
                     }
                 }
             }
+        }
+    }
+}
+
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+private fun createTrailerExoPlayer(
+    context: Context,
+    isLowRamDevice: Boolean,
+): androidx.media3.exoplayer.ExoPlayer {
+    val builder = androidx.media3.exoplayer.ExoPlayer.Builder(context)
+    if (isLowRamDevice) {
+        builder.setLoadControl(
+            androidx.media3.exoplayer.DefaultLoadControl.Builder()
+                .setBufferDurationsMs(
+                    com.fenyx.jtv.data.OttContentMetadataRepository.LOW_RAM_TRAILER_MIN_BUFFER_MS,
+                    com.fenyx.jtv.data.OttContentMetadataRepository.LOW_RAM_TRAILER_MAX_BUFFER_MS,
+                    com.fenyx.jtv.data.OttContentMetadataRepository.LOW_RAM_TRAILER_BUFFER_FOR_PLAYBACK_MS,
+                    com.fenyx.jtv.data.OttContentMetadataRepository.LOW_RAM_TRAILER_BUFFER_FOR_REBUFFER_MS,
+                )
+                .setBackBuffer(com.fenyx.jtv.data.OttContentMetadataRepository.LOW_RAM_TRAILER_BACK_BUFFER_MS, false)
+                .build()
+        )
+    }
+    return builder.build().also { exo ->
+        if (isLowRamDevice) {
+            exo.trackSelectionParameters = exo.trackSelectionParameters.buildUpon()
+                .setMaxVideoSize(
+                    com.fenyx.jtv.data.OttContentMetadataRepository.LOW_RAM_TRAILER_MAX_WIDTH,
+                    com.fenyx.jtv.data.OttContentMetadataRepository.LOW_RAM_TRAILER_MAX_HEIGHT,
+                )
+                .build()
         }
     }
 }

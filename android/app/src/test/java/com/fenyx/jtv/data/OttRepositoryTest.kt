@@ -1365,8 +1365,8 @@ class OttRepositoryTest {
         val waiter = async {
             OttRepository.fetchCatalogPage(coord, transport, "200", 0, 15, emptyMap(), nowMs = 1_000L)
         }
-        // Let waiter suspend on existing.await() before cancelling owner.
-        kotlinx.coroutines.yield()
+        // Ensure waiter is deterministically suspended on existing.await() before cancelling owner.
+        testScheduler.runCurrent()
         owner.cancelAndJoin()
         val waiterRes = waiter.await()
         assertTrue(waiterRes is OttResult.Success)
@@ -1378,11 +1378,13 @@ class OttRepositoryTest {
     fun phaseD_ownerTimeout_activeWaiterRetriesAndSucceeds() = runTest {
         OttRepository.clearAccountCache()
         var calls = 0
+        val firstStarted = CompletableDeferred<Unit>()
         val transport = object : OttRepository.HttpTransport {
             override suspend fun get(url: String, headers: Map<String, String>) = OttRepository.HttpResponse(404, "")
             override suspend fun postForm(url: String, headers: Map<String, String>, formBody: String): OttRepository.HttpResponse {
                 calls++
                 if (calls == 1) {
+                    firstStarted.complete(Unit)
                     delay(200)
                 } else {
                     delay(10)
@@ -1395,10 +1397,11 @@ class OttRepositoryTest {
         val owner = async {
             OttRepository.resolvePlayback(coord, transport, item, nowMillis = 1_000L, timeoutMs = 50L)
         }
-        delay(20)
+        firstStarted.await()
         val waiter = async {
             OttRepository.resolvePlayback(coord, transport, item, nowMillis = 1_000L, timeoutMs = 5_000L)
         }
+        testScheduler.runCurrent()
         val ownerRes = owner.await()
         val waiterRes = waiter.await()
         assertTrue(ownerRes is OttResult.Failure)
@@ -1428,7 +1431,8 @@ class OttRepositoryTest {
         started.await()
         val cancelledWaiter = launch { OttRepository.fetchCatalogPage(coord, transport, "200", 0, 15, emptyMap(), nowMs = 1_000L) }
         val activeWaiter = async { OttRepository.fetchCatalogPage(coord, transport, "200", 0, 15, emptyMap(), nowMs = 1_000L) }
-        kotlinx.coroutines.yield()
+        // Advance current virtual time so both waiters register on existing.await() before cancelling one.
+        testScheduler.runCurrent()
         cancelledWaiter.cancelAndJoin()
         release.complete(Unit)
         assertTrue(owner.await() is OttResult.Success)
@@ -1459,7 +1463,7 @@ class OttRepositoryTest {
         val owner = launch { OttRepository.fetchCatalogPage(coord, transport, "200", 0, 15, emptyMap(), nowMs = 1_000L) }
         started.await()
         val waiter = launch { OttRepository.fetchCatalogPage(coord, transport, "200", 0, 15, emptyMap(), nowMs = 1_000L) }
-        kotlinx.coroutines.yield()
+        testScheduler.runCurrent()
         waiter.cancelAndJoin()
         owner.cancelAndJoin()
 
@@ -1776,8 +1780,8 @@ class OttRepositoryTest {
             assertEquals("__hdnea__=st=1~exp=9999999999~hmac=syn_cookie", afterSameRedir["cookie"])
             assertEquals("keep", afterSameRedir["x-custom"])
 
-            // 4. Shared non-OTT client (CustomPlaylist / Live TV / Zee): preserves user Cookie/Referer/Origin/User-Agent
-            //    across cross-host redirects while still stripping Jio account auth headers.
+            // 4. Shared non-OTT client (upstream 0d03521 parity): no OTT interceptor attached, so
+            //    ordinary headers/Cookie/Referer/Origin/User-Agent follow default OkHttp redirect behaviour.
             received.clear()
             val playlistReq = okhttp3.Request.Builder()
                 .url("http://127.0.0.1:$originPort/redir-cross")
@@ -1785,7 +1789,7 @@ class OttRepositoryTest {
                 .header("Referer", "https://playlist.example/")
                 .header("Origin", "https://playlist.example")
                 .header("Cookie", "session=user_playlist_cookie")
-                .header("accesstoken", "jio_tok_must_strip")
+                .header("X-Upstream-Token", "syn_upstream_tok")
                 .header("X-Custom", "playlist-ok")
                 .build()
             Net.client.newCall(playlistReq).execute().use { resp ->
@@ -1797,8 +1801,8 @@ class OttRepositoryTest {
             assertEquals("https://playlist.example/", plTarget["referer"])
             assertEquals("https://playlist.example", plTarget["origin"])
             assertEquals("CustomPlayer/1.0", plTarget["user-agent"])
+            assertEquals("syn_upstream_tok", plTarget["x-upstream-token"])
             assertEquals("playlist-ok", plTarget["x-custom"])
-            assertFalse("Jio accesstoken must never leak on cross-host redirect", plTarget.containsKey("accesstoken"))
 
             // 5. Ordinary non-sensitive request works across hosts on both clients.
             received.clear()
@@ -1862,5 +1866,62 @@ class OttRepositoryTest {
             originServer.stop(0)
             targetServer.stop(0)
         }
+    }
+
+    @Test
+    fun phaseD_individualWaiterCancelled_repeated50Iterations_alwaysSingleHttpCall() = runTest {
+        val coord = fakeAuthCoordinator()
+        repeat(50) { iteration ->
+            OttRepository.clearAccountCache()
+            val calls = java.util.concurrent.atomic.AtomicInteger(0)
+            val started = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            val transport = object : OttRepository.HttpTransport {
+                override suspend fun get(url: String, headers: Map<String, String>): OttRepository.HttpResponse {
+                    calls.incrementAndGet()
+                    started.complete(Unit)
+                    release.await()
+                    return OttRepository.HttpResponse(
+                        200,
+                        """{"data":[{"id":"m1","title":"Shared-$iteration","stream_type":"vod","content_id":"c1","sub_category_id":"s1"}]}"""
+                    )
+                }
+            }
+            val owner = async { OttRepository.fetchCatalogPage(coord, transport, "200", 0, 15, emptyMap(), nowMs = 1_000L) }
+            started.await()
+            val cancelledWaiter = launch { OttRepository.fetchCatalogPage(coord, transport, "200", 0, 15, emptyMap(), nowMs = 1_000L) }
+            val activeWaiter = async { OttRepository.fetchCatalogPage(coord, transport, "200", 0, 15, emptyMap(), nowMs = 1_000L) }
+            testScheduler.runCurrent()
+            cancelledWaiter.cancelAndJoin()
+            release.complete(Unit)
+            assertTrue("iter=$iteration owner failed", owner.await() is OttResult.Success)
+            assertTrue("iter=$iteration waiter failed", activeWaiter.await() is OttResult.Success)
+            assertEquals("iter=$iteration expected 1 HTTP call", 1, calls.get())
+        }
+    }
+
+    @Test
+    fun extractAndRewriteOttHdnea_supportsBothSpellingsAndPreservesUnrelatedParams() {
+        val dbl = "https://cdn.example/vod/master.mpd?quality=hd&__hdnea__=st=1~exp=1783000000~hmac=abc&foo=bar#frag"
+        val single = "https://cdn.example/vod/master.m3u8?hdnea=st=2~exp=1783000100~hmac=def&lang=hi"
+        val tokenless = "https://cdn.example/vod/master.m3u8?foo=bar&myhdnea=ignore"
+
+        assertEquals("st=1~exp=1783000000~hmac=abc", OttRepository.extractOttHdneaToken(dbl))
+        assertEquals(1783000000L, JioApiClient.extractTokenExpiryEpochSec(OttRepository.extractOttHdneaToken(dbl)))
+        assertEquals("st=2~exp=1783000100~hmac=def", OttRepository.extractOttHdneaToken(single))
+        assertEquals(1783000100L, JioApiClient.extractTokenExpiryEpochSec(OttRepository.extractOttHdneaToken(single)))
+        assertEquals("", OttRepository.extractOttHdneaToken(tokenless))
+
+        // Rewrite updates ONLY the token value, keeping spelling and trailing query/fragment intact.
+        assertEquals(
+            "https://cdn.example/vod/master.mpd?quality=hd&__hdnea__=st=3~exp=1783000999~hmac=new&foo=bar#frag",
+            OttRepository.rewriteOttHdneaQueryParam(dbl, "st=3~exp=1783000999~hmac=new"),
+        )
+        assertEquals(
+            "https://cdn.example/vod/master.m3u8?hdnea=st=4~exp=1783001234~hmac=new2&lang=hi",
+            OttRepository.rewriteOttHdneaQueryParam(single, "st=4~exp=1783001234~hmac=new2"),
+        )
+        assertEquals(tokenless, OttRepository.rewriteOttHdneaQueryParam(tokenless, "st=5~exp=999~hmac=z"))
+        assertEquals(dbl, OttRepository.rewriteOttHdneaQueryParam(dbl, ""))
     }
 }

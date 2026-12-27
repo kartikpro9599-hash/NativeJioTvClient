@@ -369,4 +369,118 @@ class OttContentMetadataRepositoryTest {
         assertFalse(controller.state.active)
         assertEquals(3, created.size)
     }
+
+    @Test
+    fun lowRamTrailerPolicy_disablesAutoplayRefreshAndResume_allowsManualAndCappedConstants() {
+        // Autoplay disabled on low-RAM, preserved on normal devices.
+        assertTrue(OttContentMetadataRepository.shouldAutoplayTrailer(true, true, true, false, false, false, isLowRamDevice = false))
+        assertFalse(OttContentMetadataRepository.shouldAutoplayTrailer(true, true, true, false, false, false, isLowRamDevice = true))
+
+        // Shared keep-alive must NOT block explicit manual trailer requests on low-RAM.
+        assertFalse(
+            OttContentMetadataRepository.shouldKeepTrailerAlive(
+                hasTrailerUrl = true,
+                isHeroVisible = true,
+                isLifecycleStarted = true,
+                isLaunchingPlayback = false,
+                hasEnded = false,
+                hasFailed = false,
+                isLowRamDevice = true,
+                isManualRequest = false,
+            )
+        )
+        assertTrue(
+            OttContentMetadataRepository.shouldKeepTrailerAlive(
+                hasTrailerUrl = true,
+                isHeroVisible = true,
+                isLifecycleStarted = true,
+                isLaunchingPlayback = false,
+                hasEnded = false,
+                hasFailed = false,
+                isLowRamDevice = true,
+                isManualRequest = true,
+            )
+        )
+        // Manual low-RAM playback still tears down when offscreen, stopped, launching movie, ended, or failed.
+        assertFalse(OttContentMetadataRepository.shouldKeepTrailerAlive(true, false, true, false, false, false, isLowRamDevice = true, isManualRequest = true))
+        assertFalse(OttContentMetadataRepository.shouldKeepTrailerAlive(true, true, false, false, false, false, isLowRamDevice = true, isManualRequest = true))
+        assertFalse(OttContentMetadataRepository.shouldKeepTrailerAlive(true, true, true, true, false, false, isLowRamDevice = true, isManualRequest = true))
+        assertFalse(OttContentMetadataRepository.shouldKeepTrailerAlive(true, true, true, false, true, false, isLowRamDevice = true, isManualRequest = true))
+        assertFalse(OttContentMetadataRepository.shouldKeepTrailerAlive(true, true, true, false, false, true, isLowRamDevice = true, isManualRequest = true))
+        // Normal devices ignore isManualRequest and keep exact autoplay keep-alive behavior.
+        assertTrue(OttContentMetadataRepository.shouldKeepTrailerAlive(true, true, true, false, false, false, isLowRamDevice = false, isManualRequest = false))
+
+        // Automatic hasTrailerHint metadata refresh skipped on low-RAM, allowed on normal devices.
+        assertTrue(
+            OttContentMetadataRepository.shouldAutoRefreshMetadataForTrailer(
+                hasTrailerUrl = false,
+                hasTrailerHint = true,
+                refreshAttempted = false,
+                isHeroVisible = true,
+                isLifecycleStarted = true,
+                isLaunchingPlayback = false,
+                isLowRamDevice = false,
+            )
+        )
+        assertFalse(
+            OttContentMetadataRepository.shouldAutoRefreshMetadataForTrailer(
+                hasTrailerUrl = false,
+                hasTrailerHint = true,
+                refreshAttempted = false,
+                isHeroVisible = true,
+                isLifecycleStarted = true,
+                isLaunchingPlayback = false,
+                isLowRamDevice = true,
+            )
+        )
+        assertFalse(
+            OttContentMetadataRepository.shouldAutoRefreshMetadataForTrailer(
+                hasTrailerUrl = true,
+                hasTrailerHint = true,
+                refreshAttempted = false,
+                isHeroVisible = true,
+                isLifecycleStarted = true,
+                isLaunchingPlayback = false,
+                isLowRamDevice = false,
+            )
+        )
+
+        // Interrupted TV trailers resume on normal devices only, never automatically on low-RAM.
+        assertTrue(OttContentMetadataRepository.shouldResumeInterruptedTrailer(isTv = true, isInterrupted = true, hasEnded = false, hasFailed = false, isLowRamDevice = false))
+        assertFalse(OttContentMetadataRepository.shouldResumeInterruptedTrailer(isTv = true, isInterrupted = true, hasEnded = false, hasFailed = false, isLowRamDevice = true))
+        assertFalse(OttContentMetadataRepository.shouldResumeInterruptedTrailer(isTv = false, isInterrupted = true, hasEnded = false, hasFailed = false, isLowRamDevice = false))
+        assertFalse(OttContentMetadataRepository.shouldResumeInterruptedTrailer(isTv = true, isInterrupted = true, hasEnded = true, hasFailed = false, isLowRamDevice = false))
+        assertFalse(OttContentMetadataRepository.shouldResumeInterruptedTrailer(isTv = true, isInterrupted = true, hasEnded = false, hasFailed = true, isLowRamDevice = false))
+
+        // Start gate blocks non-manual starts on low-RAM while allowing explicit manual starts.
+        assertFalse(
+            OttContentMetadataRepository.shouldStartTrailerPlayback(
+                isKeepAliveEligible = true,
+                hasTrailerUrl = true,
+                alreadyPlayingThisToken = false,
+                isManualReplay = false,
+                hasAutoplayed = false,
+                isLowRamDevice = true,
+            )
+        )
+        assertTrue(
+            OttContentMetadataRepository.shouldStartTrailerPlayback(
+                isKeepAliveEligible = true,
+                hasTrailerUrl = true,
+                alreadyPlayingThisToken = false,
+                isManualReplay = true,
+                hasAutoplayed = false,
+                isLowRamDevice = true,
+            )
+        )
+
+        // Conservative low-RAM trailer buffering and 480p max size satisfy Media3 invariants.
+        assertEquals(854, OttContentMetadataRepository.LOW_RAM_TRAILER_MAX_WIDTH)
+        assertEquals(480, OttContentMetadataRepository.LOW_RAM_TRAILER_MAX_HEIGHT)
+        assertTrue(OttContentMetadataRepository.LOW_RAM_TRAILER_BUFFER_FOR_PLAYBACK_MS > 0)
+        assertTrue(OttContentMetadataRepository.LOW_RAM_TRAILER_MIN_BUFFER_MS >= OttContentMetadataRepository.LOW_RAM_TRAILER_BUFFER_FOR_PLAYBACK_MS)
+        assertTrue(OttContentMetadataRepository.LOW_RAM_TRAILER_MIN_BUFFER_MS >= OttContentMetadataRepository.LOW_RAM_TRAILER_BUFFER_FOR_REBUFFER_MS)
+        assertTrue(OttContentMetadataRepository.LOW_RAM_TRAILER_MAX_BUFFER_MS >= OttContentMetadataRepository.LOW_RAM_TRAILER_MIN_BUFFER_MS)
+        assertTrue(OttContentMetadataRepository.LOW_RAM_TRAILER_BACK_BUFFER_MS in 1..4_000)
+    }
 }

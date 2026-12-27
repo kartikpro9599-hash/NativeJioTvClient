@@ -1137,8 +1137,11 @@ class OttViewModel(application: Application) : AndroidViewModel(application) {
             }
                 .distinctUntilChanged()
                 .collect { (ottEnabled, jioEnabled, accountKey) ->
-                    controller.setAvailable(ottEnabled && jioEnabled && accountKey != null)
-                    OttContentMetadataRepository.setAccountScope(accountKey)
+                    val eligible = ottEnabled && jioEnabled && accountKey != null
+                    controller.setAvailable(eligible)
+                    if (eligible || accountKey == null) {
+                        OttContentMetadataRepository.setAccountScope(accountKey)
+                    }
                     if (!observedFirstAccount) {
                         observedFirstAccount = true
                         lastAccountKey = accountKey
@@ -1155,6 +1158,11 @@ class OttViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
         }
+    }
+
+    override fun onCleared() {
+        controller.setAvailable(false)
+        super.onCleared()
     }
 
     fun setAvailable(available: Boolean) = controller.setAvailable(available)

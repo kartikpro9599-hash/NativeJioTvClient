@@ -204,4 +204,73 @@ class OttTvDetailsTest {
         // Interrupted automatic trailer returning to HERO MUST also wait 3s!
         assertTrue(OttContentMetadataRepository.shouldDelayTrailerStart(isManualReplay = false, resumingInterrupted = true))
     }
+
+    @Test
+    fun tvFocusPolicy_routesThroughAudioChipsWhenPresent_andPreservesFallbackWithoutChips() {
+        // Selectable audio chips exist: action row UP and Mute DOWN both land on audio chips.
+        assertEquals(
+            OttTvFocusTarget.AUDIO_CHIPS,
+            OttTvFocusPolicy.upFromActionRow(hasSelectableAudioChips = true, muteVisible = true),
+        )
+        assertEquals(
+            OttTvFocusTarget.AUDIO_CHIPS,
+            OttTvFocusPolicy.upFromActionRow(hasSelectableAudioChips = true, muteVisible = false),
+        )
+        assertEquals(
+            OttTvFocusTarget.AUDIO_CHIPS,
+            OttTvFocusPolicy.downFromMute(hasSelectableAudioChips = true, isDirectlyPlayable = true, hasRelated = true),
+        )
+        assertEquals(
+            OttTvFocusTarget.AUDIO_CHIPS,
+            OttTvFocusPolicy.downFromMute(hasSelectableAudioChips = true, isDirectlyPlayable = false, hasRelated = false),
+        )
+        assertEquals(OttTvFocusTarget.MUTE, OttTvFocusPolicy.upFromAudioChips(muteVisible = true))
+        assertEquals(OttTvFocusTarget.NONE, OttTvFocusPolicy.upFromAudioChips(muteVisible = false))
+        assertEquals(OttTvFocusTarget.LAST_HERO_ACTION, OttTvFocusPolicy.downFromAudioChips())
+
+        // No selectable chips: preserve direct UP to Mute (or Cancel) and DOWN from Mute to primary action.
+        assertEquals(
+            OttTvFocusTarget.MUTE,
+            OttTvFocusPolicy.upFromActionRow(hasSelectableAudioChips = false, muteVisible = true),
+        )
+        assertEquals(
+            OttTvFocusTarget.NONE,
+            OttTvFocusPolicy.upFromActionRow(hasSelectableAudioChips = false, muteVisible = false),
+        )
+        assertEquals(
+            OttTvFocusTarget.PRIMARY_ACTION,
+            OttTvFocusPolicy.downFromMute(hasSelectableAudioChips = false, isDirectlyPlayable = true, hasRelated = true),
+        )
+        assertEquals(
+            OttTvFocusTarget.MORE_LIKE_THIS,
+            OttTvFocusPolicy.downFromMute(hasSelectableAudioChips = false, isDirectlyPlayable = false, hasRelated = true),
+        )
+        assertEquals(
+            OttTvFocusTarget.NONE,
+            OttTvFocusPolicy.downFromMute(hasSelectableAudioChips = false, isDirectlyPlayable = false, hasRelated = false),
+        )
+
+        // Detached LazyRow protection: selected chip preferred when attached, else first attached chip, else null.
+        val langs = listOf("hi", "en", "ta", "te", "ml")
+        assertEquals(
+            "ta",
+            OttTvFocusPolicy.resolveAudioChipFocusTarget(langs, selectedCode = "ta", attachedCodes = setOf("hi", "en", "ta")),
+        )
+        assertEquals(
+            "hi",
+            OttTvFocusPolicy.resolveAudioChipFocusTarget(langs, selectedCode = "ml", attachedCodes = setOf("hi", "en")),
+        )
+        assertEquals(
+            "en",
+            OttTvFocusPolicy.resolveAudioChipFocusTarget(langs, selectedCode = null, attachedCodes = setOf("en", "ta")),
+        )
+        assertEquals(
+            null,
+            OttTvFocusPolicy.resolveAudioChipFocusTarget(langs, selectedCode = "hi", attachedCodes = emptySet()),
+        )
+        assertEquals(
+            null,
+            OttTvFocusPolicy.resolveAudioChipFocusTarget(emptyList(), selectedCode = "hi", attachedCodes = setOf("hi")),
+        )
+    }
 }

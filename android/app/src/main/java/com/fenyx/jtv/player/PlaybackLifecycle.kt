@@ -412,4 +412,39 @@ class OttResumeState(
         if (targetTitleId == null || !isSeekable || titleId != targetTitleId) return C.TIME_UNSET
         return positionMs.takeIf { it != C.TIME_UNSET && it > 0L } ?: C.TIME_UNSET
     }
+
+    /**
+     * Runs initial OTT resume/reset setup at most once per navigation entry for [ottKey].
+     * When [consumedKey] already matches [ottKey] (e.g. Settings -> Back or activity recreation),
+     * neither re-applies `startFromBeginning` nor reloads a stale nav-arg position over checkpoints.
+     */
+    fun initializeForEntry(
+        ottKey: String,
+        consumedKey: String?,
+        startFromBeginning: Boolean,
+        initialResumePositionMs: Long,
+        loadStoredResumePositionMs: () -> Long,
+    ): OttEntryInitResult {
+        resetForTitle(ottKey)
+        if (consumedKey == ottKey) {
+            return OttEntryInitResult(initialized = false, shouldPersistForceReset = false)
+        }
+        if (startFromBeginning) {
+            clearPosition()
+            return OttEntryInitResult(initialized = true, shouldPersistForceReset = true)
+        }
+        if (positionMs <= 0L) {
+            val initPos = initialResumePositionMs.takeIf { it > 0L } ?: loadStoredResumePositionMs()
+            if (initPos > 0L) {
+                capture(ottKey, initPos, isSeekable = true, hasEnded = false)
+            }
+        }
+        return OttEntryInitResult(initialized = true, shouldPersistForceReset = false)
+    }
 }
+
+/** Result of once-per-navigation-entry OTT initialization. */
+data class OttEntryInitResult(
+    val initialized: Boolean,
+    val shouldPersistForceReset: Boolean,
+)

@@ -10,8 +10,11 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import com.fenyx.jtv.Main
 import com.fenyx.jtv.Ott
 import com.fenyx.jtv.OttPlayer
+import com.fenyx.jtv.OttLifecycleSnapshot
 import com.fenyx.jtv.Settings
+import com.fenyx.jtv.isOttStartupBlocked
 import com.fenyx.jtv.isOttVisible
+import com.fenyx.jtv.planOttLifecycle
 import com.fenyx.jtv.sanitizeOttBackStackIfKnown
 import com.fenyx.jtv.ui.main.homeSourceIds
 import kotlinx.coroutines.CoroutineScope
@@ -55,12 +58,12 @@ class OttOptInTest {
 
     private fun newStoreFile(name: String): File = File(tmp.root, name)
 
-    private suspend fun withFileStore(file: File, block: suspend (DataStore<Preferences>, SettingsManager) -> Unit) {
+    private suspend fun withFileStore(file: File, block: suspend (DataStore<Preferences>) -> Unit) {
         val job = SupervisorJob()
         val scope = CoroutineScope(job + Dispatchers.IO)
         val ds = PreferenceDataStoreFactory.create(scope = scope) { file }
         try {
-            block(ds, SettingsManager(ds))
+            block(ds)
         } finally {
             job.cancelAndJoin()
         }
@@ -69,68 +72,85 @@ class OttOptInTest {
     @Test
     fun freshInstall_ottDisabledByDefault() = runBlocking {
         val file = newStoreFile("fresh.preferences_pb")
-        withFileStore(file) { _, sm ->
-            assertFalse(sm.ottEnabledFlow.first())
-            assertTrue(sm.jioEnabledFlow.first())
+        withFileStore(file) { ds ->
+            assertFalse(SettingsManager.ottEnabledFlow(ds).first())
+            assertNull(ds.data.first()[booleanPreferencesKey("ott_enabled")])
         }
     }
 
     @Test
     fun existingInstallUpgradePath_withoutOttKey_defaultsToDisabled() = runBlocking {
         val file = newStoreFile("upgrade.preferences_pb")
-        withFileStore(file) { ds, sm ->
+        withFileStore(file) { ds ->
             ds.edit { prefs ->
                 prefs[booleanPreferencesKey("jio_enabled")] = true
                 prefs[stringPreferencesKey("auth_sso_token")] = "existing-sso"
                 prefs[stringPreferencesKey("playlists")] = """[{"id":"p1","name":"Home M3U","kind":"m3u","url":"https://example.com/list.m3u","enabled":true,"block":0}]"""
                 prefs[booleanPreferencesKey("epg_mode")] = true
             }
-            assertFalse(sm.ottEnabledFlow.first())
-            assertTrue(sm.jioEnabledFlow.first())
-            assertEquals("existing-sso", sm.authDataFlow.first()?.ssoToken)
+            assertFalse(SettingsManager.ottEnabledFlow(ds).first())
+            val prefs = ds.data.first()
+            assertEquals(true, prefs[booleanPreferencesKey("jio_enabled")])
+            assertEquals("existing-sso", prefs[stringPreferencesKey("auth_sso_token")])
+            assertEquals(true, prefs[booleanPreferencesKey("epg_mode")])
         }
     }
 
     @Test
-    fun ottEnabled_persistsAcrossInstances_andIsInBackupAllowList() = runBlocking {
-        // Persist true across distinct SettingsManager instances backed by the same file
+    fun ottEnabled_persistsAcrossInstances_andBackupRoundTrips() = runBlocking {
+        // Persist true across distinct DataStore instances backed by the same file
         val fileTrue = newStoreFile("persist_true.preferences_pb")
-        withFileStore(fileTrue) { _, sm ->
-            sm.setOttEnabled(true)
-            assertTrue(sm.ottEnabledFlow.first())
+        withFileStore(fileTrue) { ds ->
+            SettingsManager.setOttEnabled(ds, true)
+            assertTrue(SettingsManager.ottEnabledFlow(ds).first())
         }
-        withFileStore(fileTrue) { _, sm2 ->
-            assertTrue(sm2.ottEnabledFlow.first())
+        withFileStore(fileTrue) { ds2 ->
+            assertTrue(SettingsManager.ottEnabledFlow(ds2).first())
         }
 
-        // Persist false across distinct SettingsManager instances backed by a file
+        // Persist false across distinct DataStore instances backed by a file
         val fileFalse = newStoreFile("persist_false.preferences_pb")
-        withFileStore(fileFalse) { _, sm ->
-            sm.setOttEnabled(false)
-            assertFalse(sm.ottEnabledFlow.first())
+        withFileStore(fileFalse) { ds ->
+            SettingsManager.setOttEnabled(ds, false)
+            assertFalse(SettingsManager.ottEnabledFlow(ds).first())
         }
-        withFileStore(fileFalse) { _, sm2 ->
-            assertFalse(sm2.ottEnabledFlow.first())
+        withFileStore(fileFalse) { ds2 ->
+            assertFalse(SettingsManager.ottEnabledFlow(ds2).first())
         }
 
-        // Sequential toggles on the same SettingsManager instance
-        val memSm = SettingsManager(InMemoryPreferencesDataStore())
-        assertFalse(memSm.ottEnabledFlow.first())
-        memSm.setOttEnabled(true)
-        assertTrue(memSm.ottEnabledFlow.first())
-        memSm.setOttEnabled(false)
-        assertFalse(memSm.ottEnabledFlow.first())
+        // Sequential toggles on the same in-memory DataStore
+        val memStore = InMemoryPreferencesDataStore()
+        assertFalse(SettingsManager.ottEnabledFlow(memStore).first())
+        assertFalse(SettingsManager.exportBooleanSettings(memStore.data.first()).containsKey("ott_enabled"))
+        SettingsManager.setOttEnabled(memStore, true)
+        assertTrue(SettingsManager.ottEnabledFlow(memStore).first())
 
-        // Verify ott_enabled is in SettingsManager's backupBooleans allow-list and export/import don't throw
-        val backupField = SettingsManager::class.java.getDeclaredField("backupBooleans")
-        backupField.isAccessible = true
-        @Suppress("UNCHECKED_CAST")
-        val backupKeys = backupField.get(memSm) as List<Preferences.Key<Boolean>>
-        assertTrue(backupKeys.any { it.name == "ott_enabled" })
+        // Verify ott_enabled round-trips through SettingsManager's real backupBooleans allow-list
+        // (uses the pure map helpers because Android's stubbed org.json.JSONObject is a no-op on JVM)
+        val exportedTrue = SettingsManager.exportBooleanSettings(memStore.data.first())
+        assertEquals(true, exportedTrue["ott_enabled"])
 
-        val exported = memSm.exportSettings()
-        assertEquals(0, memSm.importSettings(exported))
-        assertEquals(0, memSm.importSettings(JSONObject()))
+        val target = InMemoryPreferencesDataStore()
+        var imported = 0
+        target.edit { imported = SettingsManager.importBooleanSettings(it, exportedTrue) }
+        assertEquals(1, imported)
+        assertTrue(SettingsManager.ottEnabledFlow(target).first())
+
+        SettingsManager.setOttEnabled(memStore, false)
+        assertFalse(SettingsManager.ottEnabledFlow(memStore).first())
+        val exportedFalse = SettingsManager.exportBooleanSettings(memStore.data.first())
+        assertEquals(false, exportedFalse["ott_enabled"])
+        target.edit { imported = SettingsManager.importBooleanSettings(it, exportedFalse) }
+        assertEquals(1, imported)
+        assertFalse(SettingsManager.ottEnabledFlow(target).first())
+
+        // Wrong type in backup is ignored
+        target.edit { imported = SettingsManager.importBooleanSettings(it, mapOf("ott_enabled" to "yes")) }
+        assertEquals(0, imported)
+        assertFalse(SettingsManager.ottEnabledFlow(target).first())
+        target.edit { imported = SettingsManager.importBooleanSettings(it, emptyMap()) }
+        assertEquals(0, imported)
+        assertEquals(0, SettingsManager.importSettings(target, JSONObject()))
     }
 
     @Test
@@ -144,12 +164,104 @@ class OttOptInTest {
         assertFalse(isOttVisible(null, null))
 
         // Saving/restoring ott_enabled = true while jio_enabled = false keeps OTT hidden
-        val sm = SettingsManager(InMemoryPreferencesDataStore())
-        sm.setJioEnabled(false)
-        sm.setOttEnabled(true)
-        assertTrue(sm.ottEnabledFlow.first())
-        assertFalse(sm.jioEnabledFlow.first())
-        assertFalse(isOttVisible(sm.jioEnabledFlow.first(), sm.ottEnabledFlow.first()))
+        val ds = InMemoryPreferencesDataStore()
+        ds.edit { it[booleanPreferencesKey("jio_enabled")] = false }
+        SettingsManager.setOttEnabled(ds, true)
+        assertTrue(SettingsManager.ottEnabledFlow(ds).first())
+        assertFalse(ds.data.first()[booleanPreferencesKey("jio_enabled")] ?: true)
+        assertFalse(isOttVisible(ds.data.first()[booleanPreferencesKey("jio_enabled")] ?: true, SettingsManager.ottEnabledFlow(ds).first()))
+    }
+
+    @Test
+    fun part5_allNineLifecycleAndStartupScenarios() {
+        val ottItem = OttPlayer(
+            id = "m1",
+            title = "Movie",
+            streamType = "vod",
+            providerId = "200",
+            contentId = "c1",
+            subCategoryId = "s1",
+        )
+        val restoredStack = listOf(Main, Ott, ottItem)
+
+        // 1. Cold start with OTT disabled: startup does not block on ottEnabled, zero OTT side effects
+        assertTrue(isOttStartupBlocked(jioEnabled = null))
+        assertFalse(isOttStartupBlocked(jioEnabled = true))
+        val coldDisabled = planOttLifecycle(OttLifecycleSnapshot(), jioEnabled = true, ottEnabled = false, "acctA", "acctA:u1:1")
+        assertFalse(coldDisabled.next.active)
+        assertFalse(coldDisabled.next.progressStoreInitialized)
+        assertNull(coldDisabled.setActiveAccount)
+        assertFalse(coldDisabled.clearProgressMemory)
+        assertFalse(coldDisabled.clearRepoCaches)
+        assertFalse(coldDisabled.disposeViewModel)
+
+        // 2. Cold start with OTT enabled: initializes active account once prefs are loaded
+        val coldEnabled = planOttLifecycle(OttLifecycleSnapshot(), jioEnabled = true, ottEnabled = true, "acctA", "acctA:u1:1")
+        assertTrue(coldEnabled.next.active)
+        assertEquals("acctA", coldEnabled.setActiveAccount)
+        assertFalse(coldEnabled.clearProgressMemory)
+        assertFalse(coldEnabled.clearRepoCaches)
+        assertFalse(coldEnabled.disposeViewModel)
+
+        // 3. Existing install without OTT preference: defaults to disabled, no OTT init
+        assertFalse(isOttVisible(jioEnabled = true, ottEnabled = null))
+        val upgradeLoading = planOttLifecycle(OttLifecycleSnapshot(), jioEnabled = true, ottEnabled = null, "acctA", "acctA:u1:1")
+        assertFalse(upgradeLoading.next.active)
+        assertNull(upgradeLoading.setActiveAccount)
+        assertFalse(upgradeLoading.clearProgressMemory)
+        assertFalse(upgradeLoading.clearRepoCaches)
+        assertFalse(upgradeLoading.disposeViewModel)
+
+        // 4. JioTV disabled with OTT preference enabled: stays disabled and strips restored OTT entries
+        val jioOff = planOttLifecycle(OttLifecycleSnapshot(), jioEnabled = false, ottEnabled = true, "acctA", "acctA:u1:1")
+        assertFalse(jioOff.next.active)
+        assertNull(jioOff.setActiveAccount)
+        assertEquals(listOf(Main), sanitizeOttBackStackIfKnown(restoredStack, jioEnabled = false, ottEnabled = true))
+
+        // 5. Enable OTT during session: activates cleanly from inactive state
+        val enabledMidSession = planOttLifecycle(coldDisabled.next, jioEnabled = true, ottEnabled = true, "acctA", "acctA:u1:1")
+        assertTrue(enabledMidSession.next.active)
+        assertEquals("acctA", enabledMidSession.setActiveAccount)
+        assertFalse(enabledMidSession.disposeViewModel)
+
+        // 6. Disable OTT after browsing: disposes ViewModel & clears in-memory progress, leaves stack safe
+        val disabledAfterBrowse = planOttLifecycle(enabledMidSession.next, jioEnabled = true, ottEnabled = false, "acctA", "acctA:u1:1")
+        assertFalse(disabledAfterBrowse.next.active)
+        assertTrue(disabledAfterBrowse.clearProgressMemory)
+        assertFalse(disabledAfterBrowse.clearRepoCaches)
+        assertTrue(disabledAfterBrowse.disposeViewModel)
+        assertEquals(listOf(Main), sanitizeOttBackStackIfKnown(restoredStack, jioEnabled = true, ottEnabled = false))
+
+        // 7. Logout and account switching
+        val switchedAccount = planOttLifecycle(enabledMidSession.next, jioEnabled = true, ottEnabled = true, "acctB", "acctB:u2:2")
+        assertTrue(switchedAccount.next.active)
+        assertEquals("acctB", switchedAccount.setActiveAccount)
+        assertTrue(switchedAccount.clearRepoCaches)
+        assertTrue(switchedAccount.disposeViewModel)
+
+        val loggedOut = planOttLifecycle(switchedAccount.next, jioEnabled = true, ottEnabled = true, null, null)
+        assertFalse(loggedOut.next.active)
+        assertTrue(loggedOut.clearProgressMemory)
+        assertTrue(loggedOut.clearRepoCaches)
+        assertTrue(loggedOut.disposeViewModel)
+
+        val loggedOutWhilePrefsNull = planOttLifecycle(enabledMidSession.next, jioEnabled = true, ottEnabled = null, null, null)
+        assertFalse(loggedOutWhilePrefsNull.next.active)
+        assertTrue(loggedOutWhilePrefsNull.clearProgressMemory)
+        assertTrue(loggedOutWhilePrefsNull.clearRepoCaches)
+        assertTrue(loggedOutWhilePrefsNull.disposeViewModel)
+
+        // 8. Restored navigation while preferences are loading: preserves OTT entries until known
+        assertNull(sanitizeOttBackStackIfKnown(restoredStack, jioEnabled = null, ottEnabled = null))
+        assertNull(sanitizeOttBackStackIfKnown(restoredStack, jioEnabled = true, ottEnabled = null))
+        assertNull(sanitizeOttBackStackIfKnown(restoredStack, jioEnabled = null, ottEnabled = true))
+        assertEquals(listOf(Main), sanitizeOttBackStackIfKnown(listOf(Ott, ottItem), jioEnabled = true, ottEnabled = false))
+
+        // 9. Live TV playback without initializing OTT storage: cold disabled + Live route never touches OTT
+        assertFalse(isOttVisible(jioEnabled = true, ottEnabled = false))
+        assertFalse(coldDisabled.next.progressStoreInitialized)
+        assertNull(coldDisabled.setActiveAccount)
+        assertFalse(coldDisabled.disposeViewModel)
     }
 
     @Test

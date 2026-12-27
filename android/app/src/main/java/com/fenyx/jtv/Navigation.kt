@@ -112,6 +112,71 @@ val LocalMiniBarInset = staticCompositionLocalOf<State<Dp>> { mutableStateOf(0.d
 internal fun isOttVisible(jioEnabled: Boolean?, ottEnabled: Boolean?): Boolean =
     (jioEnabled == true) && (ottEnabled == true)
 
+internal fun isOttStartupBlocked(jioEnabled: Boolean?): Boolean =
+    jioEnabled == null
+
+internal data class OttLifecycleSnapshot(
+    val active: Boolean = false,
+    val progressStoreInitialized: Boolean = false,
+    val progressAccountKey: String? = null,
+    val sessionAccountKey: String? = null,
+)
+
+internal data class OttLifecyclePlan(
+    val next: OttLifecycleSnapshot,
+    val setActiveAccount: String? = null,
+    val clearProgressMemory: Boolean = false,
+    val clearRepoCaches: Boolean = false,
+    val disposeViewModel: Boolean = false,
+)
+
+internal fun planOttLifecycle(
+    previous: OttLifecycleSnapshot,
+    jioEnabled: Boolean?,
+    ottEnabled: Boolean?,
+    progressAccountKey: String?,
+    sessionAccountKey: String?,
+): OttLifecyclePlan {
+    val active = isOttVisible(jioEnabled, ottEnabled) && sessionAccountKey != null
+    if (active) {
+        val accountChanged = previous.sessionAccountKey != null && previous.sessionAccountKey != sessionAccountKey
+        val shouldSetAccount = progressAccountKey != null &&
+            (!previous.progressStoreInitialized || previous.progressAccountKey != progressAccountKey)
+        val shouldClearProgress = progressAccountKey == null && previous.progressStoreInitialized
+        return OttLifecyclePlan(
+            next = OttLifecycleSnapshot(
+                active = true,
+                progressStoreInitialized = progressAccountKey != null,
+                progressAccountKey = progressAccountKey,
+                sessionAccountKey = sessionAccountKey,
+            ),
+            setActiveAccount = if (shouldSetAccount) progressAccountKey else null,
+            clearProgressMemory = shouldClearProgress,
+            clearRepoCaches = accountChanged,
+            disposeViewModel = accountChanged,
+        )
+    }
+    // Keep restored/previous OTT state untouched while preferences are still loading unless the user logged out.
+    if (jioEnabled == null || ottEnabled == null) {
+        if (sessionAccountKey == null && previous.active) {
+            return OttLifecyclePlan(
+                next = OttLifecycleSnapshot(),
+                clearProgressMemory = previous.progressStoreInitialized,
+                clearRepoCaches = true,
+                disposeViewModel = true,
+            )
+        }
+        return OttLifecyclePlan(next = previous)
+    }
+    val wasActive = previous.active
+    return OttLifecyclePlan(
+        next = OttLifecycleSnapshot(),
+        clearProgressMemory = previous.progressStoreInitialized,
+        clearRepoCaches = wasActive && sessionAccountKey == null,
+        disposeViewModel = wasActive,
+    )
+}
+
 internal fun sanitizeOttBackStackIfKnown(
     keys: List<NavKey>,
     jioEnabled: Boolean?,
@@ -167,15 +232,42 @@ fun MainNavigation() {
     val backStack = rememberNavBackStack(Main)
     val scope = androidx.compose.runtime.rememberCoroutineScope()
     val mainViewModel: MainViewModel = viewModel()
-    val ottViewModel: com.fenyx.jtv.ui.ott.OttViewModel = viewModel()
-    androidx.compose.runtime.LaunchedEffect(jioEnabled, ottEnabled) {
-        if (jioEnabled != null && ottEnabled != null) {
-            ottViewModel.setAvailable(ottVisible)
-            sanitizeOttBackStackIfKnown(backStack, jioEnabled, ottEnabled)?.let { cleaned ->
-                if (cleaned != backStack.toList()) {
-                    backStack.clear()
-                    backStack.addAll(cleaned)
-                }
+    val ottSessionAccountKey = authData?.let { "${it.crmid}:${it.uniqueId}:${it.userId}" }
+    val ottProgressAccountKey = authData?.let { it.crmid.takeIf(String::isNotBlank) ?: it.userId }
+    val ottActive = ottVisible && ottSessionAccountKey != null
+    // Scoped owner so disabling OTT or switching/clearing accounts disposes OttViewModel and cancels its collectors/jobs.
+    val ottVmOwner = remember(ottActive, ottSessionAccountKey) {
+        if (!ottActive) null else object : androidx.lifecycle.ViewModelStoreOwner {
+            override val viewModelStore = androidx.lifecycle.ViewModelStore()
+        }
+    }
+    androidx.compose.runtime.DisposableEffect(ottVmOwner) {
+        onDispose { ottVmOwner?.viewModelStore?.clear() }
+    }
+    val ottLifecycle = remember { mutableStateOf(OttLifecycleSnapshot()) }
+    androidx.compose.runtime.LaunchedEffect(jioEnabled, ottEnabled, ottProgressAccountKey, ottSessionAccountKey) {
+        val plan = planOttLifecycle(
+            previous = ottLifecycle.value,
+            jioEnabled = jioEnabled,
+            ottEnabled = ottEnabled,
+            progressAccountKey = ottProgressAccountKey,
+            sessionAccountKey = ottSessionAccountKey,
+        )
+        ottLifecycle.value = plan.next
+        if (plan.clearRepoCaches) {
+            com.fenyx.jtv.data.OttRepository.clearAccountCache(context)
+            com.fenyx.jtv.data.OttContentMetadataRepository.clearAccountCache(context)
+        }
+        if (plan.clearProgressMemory) {
+            com.fenyx.jtv.data.OttWatchProgressStore.get(context).clearActiveAccountMemory()
+        }
+        plan.setActiveAccount?.let { key ->
+            com.fenyx.jtv.data.OttWatchProgressStore.get(context).setActiveAccount(key)
+        }
+        sanitizeOttBackStackIfKnown(backStack, jioEnabled, ottEnabled)?.let { cleaned ->
+            if (cleaned != backStack.toList()) {
+                backStack.clear()
+                backStack.addAll(cleaned)
             }
         }
     }
@@ -358,19 +450,12 @@ fun MainNavigation() {
     // the Watch Next entry.
     val hadAuth = remember { mutableStateOf(false) }
     androidx.compose.runtime.LaunchedEffect(authData) {
-        val progressStore = com.fenyx.jtv.data.OttWatchProgressStore.get(context)
-        if (authData != null) {
-            hadAuth.value = true
-            progressStore.setActiveAccount(authData?.crmid?.takeIf { it.isNotBlank() } ?: authData?.userId)
-        } else {
-            progressStore.clearActiveAccountMemory()
-            if (hadAuth.value) {
-                session.value = null; hadAuth.value = false
-                backStack.removeAll { it is Player || it is Ott || it is OttPlayer } // TV: the old player must not come back on Back after signing in again
-                if (backStack.isEmpty()) backStack.add(Main)
-                ottViewModel.setAvailable(false)
-                com.fenyx.jtv.data.WatchNext.clear(context)
-            }
+        if (authData != null) hadAuth.value = true
+        else if (hadAuth.value) {
+            session.value = null; hadAuth.value = false
+            backStack.removeAll { it is Player || it is Ott || it is OttPlayer } // TV: the old player must not come back on Back after signing in again
+            if (backStack.isEmpty()) backStack.add(Main)
+            com.fenyx.jtv.data.WatchNext.clear(context)
         }
     }
 
@@ -382,7 +467,7 @@ fun MainNavigation() {
     // Simple / Advanced (Settings → Mode); not chosen = Advanced.
     val uiMode by settingsManager.uiModeFlow.collectAsState(initial = null)
 
-    if (jioEnabled == null || ottEnabled == null) {
+    if (isOttStartupBlocked(jioEnabled)) {
         LoadingScreen()
     } else if (authData == null && jioEnabled == true) {
         // Sign-in is only needed for JioTV. Skip = own playlists only (JioTV off, back on in Settings;
@@ -484,15 +569,21 @@ fun MainNavigation() {
                   }
                 }
                 entry<Ott> {
-                    if (!ottVisible) {
+                    if (!ottVisible || ottVmOwner == null) {
                         LoadingScreen()
-                        androidx.compose.runtime.LaunchedEffect(ottVisible) {
+                        androidx.compose.runtime.LaunchedEffect(jioEnabled, ottEnabled) {
                             sanitizeOttBackStackIfKnown(backStack, jioEnabled, ottEnabled)?.let { cleaned ->
                                 backStack.clear()
                                 backStack.addAll(cleaned)
                             }
                         }
                     } else {
+                        val app = context.applicationContext as android.app.Application
+                        val ottViewModel: com.fenyx.jtv.ui.ott.OttViewModel = viewModel(
+                            viewModelStoreOwner = ottVmOwner,
+                            key = ottSessionAccountKey,
+                            factory = androidx.lifecycle.ViewModelProvider.AndroidViewModelFactory.getInstance(app),
+                        )
                         TopLevel(null, onTab) { m ->
                             com.fenyx.jtv.ui.ott.OttCatalogScreen(
                                 onTab = onTab,

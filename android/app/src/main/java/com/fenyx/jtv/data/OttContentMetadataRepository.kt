@@ -31,6 +31,13 @@ object OttContentMetadataRepository {
     const val MAX_DISK_FILES = 100
     const val DEFAULT_TIMEOUT_MS = 8_000L
     const val TRAILER_AUTOPLAY_DELAY_MS = 3_000L
+    const val LOW_RAM_TRAILER_MAX_WIDTH = 854
+    const val LOW_RAM_TRAILER_MAX_HEIGHT = 480
+    const val LOW_RAM_TRAILER_MIN_BUFFER_MS = 5_000
+    const val LOW_RAM_TRAILER_MAX_BUFFER_MS = 10_000
+    const val LOW_RAM_TRAILER_BUFFER_FOR_PLAYBACK_MS = 1_500
+    const val LOW_RAM_TRAILER_BUFFER_FOR_REBUFFER_MS = 2_500
+    const val LOW_RAM_TRAILER_BACK_BUFFER_MS = 2_000
 
     /** Pure eligibility gate for inline hero/preview trailer playback. */
     fun shouldAutoplayTrailer(
@@ -40,8 +47,51 @@ object OttContentMetadataRepository {
         isLaunchingPlayback: Boolean,
         hasEnded: Boolean,
         hasFailed: Boolean,
-    ): Boolean = hasTrailerUrl && isHeroVisible && isLifecycleStarted &&
+        isLowRamDevice: Boolean = false,
+    ): Boolean = !isLowRamDevice && hasTrailerUrl && isHeroVisible && isLifecycleStarted &&
         !isLaunchingPlayback && !hasEnded && !hasFailed
+
+    /** Pure keep-alive gate that disables autoplay on low-RAM devices without blocking manual playback. */
+    fun shouldKeepTrailerAlive(
+        hasTrailerUrl: Boolean,
+        isHeroVisible: Boolean,
+        isLifecycleStarted: Boolean,
+        isLaunchingPlayback: Boolean,
+        hasEnded: Boolean,
+        hasFailed: Boolean,
+        isLowRamDevice: Boolean = false,
+        isManualRequest: Boolean = false,
+    ): Boolean {
+        if (isLowRamDevice && !isManualRequest) return false
+        return hasTrailerUrl && isHeroVisible && isLifecycleStarted &&
+            !isLaunchingPlayback && !hasEnded && !hasFailed
+    }
+
+    /** Pure gate for whether disk-cached hasTrailerHint may trigger an automatic metadata refresh. */
+    fun shouldAutoRefreshMetadataForTrailer(
+        hasTrailerUrl: Boolean,
+        hasTrailerHint: Boolean,
+        refreshAttempted: Boolean,
+        isHeroVisible: Boolean,
+        isLifecycleStarted: Boolean,
+        isLaunchingPlayback: Boolean,
+        isLowRamDevice: Boolean = false,
+    ): Boolean = !isLowRamDevice &&
+        !hasTrailerUrl &&
+        hasTrailerHint &&
+        !refreshAttempted &&
+        isHeroVisible &&
+        isLifecycleStarted &&
+        !isLaunchingPlayback
+
+    /** Pure gate for whether an interrupted TV trailer may automatically resume on hero return. */
+    fun shouldResumeInterruptedTrailer(
+        isTv: Boolean,
+        isInterrupted: Boolean,
+        hasEnded: Boolean,
+        hasFailed: Boolean,
+        isLowRamDevice: Boolean = false,
+    ): Boolean = isTv && !isLowRamDevice && isInterrupted && !hasEnded && !hasFailed
 
     /** Pure gate deciding whether a trailer start should wait the 3s delay. */
     fun shouldDelayTrailerStart(
@@ -59,8 +109,10 @@ object OttContentMetadataRepository {
         alreadyPlayingThisToken: Boolean,
         isManualReplay: Boolean,
         hasAutoplayed: Boolean,
+        isLowRamDevice: Boolean = false,
     ): Boolean {
         if (!isKeepAliveEligible || !hasTrailerUrl) return false
+        if (isLowRamDevice && !isManualReplay) return false
         if (alreadyPlayingThisToken) return false
         return isManualReplay || !hasAutoplayed
     }

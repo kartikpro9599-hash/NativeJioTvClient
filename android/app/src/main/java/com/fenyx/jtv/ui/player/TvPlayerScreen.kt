@@ -389,10 +389,17 @@ fun TvPlayerScreen(
     val zapPreloader = builtPlayer.preloader
 
     val ottKey = ottItem?.let { com.fenyx.jtv.player.ottResumeKey(it.providerId, it.id) }
-    val ottProgressStore = remember(context) { com.fenyx.jtv.data.OttWatchProgressStore.get(context) }
-    val ottPersistScope = remember { kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO) }
-    val ottPersistGen = remember(ottKey) { ottProgressStore.currentGeneration() }
+    val ottProgressStore = remember(context, ottItem != null) {
+        if (ottItem != null) com.fenyx.jtv.data.OttWatchProgressStore.get(context) else null
+    }
+    val ottPersistScope = remember(ottItem != null) {
+        if (ottItem != null) kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO) else null
+    }
+    val ottPersistGen = remember(ottKey, ottProgressStore) {
+        ottProgressStore?.currentGeneration() ?: 0L
+    }
     var lastOttPersistElapsedMs by remember { mutableLongStateOf(0L) }
+    var consumedOttInitKey by rememberSaveable { mutableStateOf<String?>(null) }
     var savedOttTitleId by rememberSaveable { mutableStateOf(ottKey) }
     var savedOttPositionMs by rememberSaveable { mutableLongStateOf(C.TIME_UNSET) }
     val ottResume = remember { com.fenyx.jtv.player.OttResumeState(savedOttTitleId, savedOttPositionMs) }
@@ -407,14 +414,16 @@ fun TvPlayerScreen(
         throttle: Boolean = false,
     ) {
         val item = ottItem ?: return
+        val store = ottProgressStore ?: return
+        val persistScope = ottPersistScope ?: return
         val nowEl = android.os.SystemClock.elapsedRealtime()
         if (throttle && nowEl - lastOttPersistElapsedMs < com.fenyx.jtv.data.OttWatchProgressStore.SAVE_INTERVAL_MS) return
         if (!forceReset && !completed && (!isSeekable || positionMs == C.TIME_UNSET || positionMs <= 0L)) return
         lastOttPersistElapsedMs = nowEl
-        val seq = ottProgressStore.nextWriteSeq()
+        val seq = store.nextWriteSeq()
         val lang = language.takeIf { it.isNotBlank() }
-        ottPersistScope.launch {
-            ottProgressStore.save(
+        persistScope.launch {
+            store.save(
                 item = item,
                 positionMs = positionMs,
                 durationMs = durationMs.coerceAtLeast(0L),
@@ -446,26 +455,29 @@ fun TvPlayerScreen(
         }
     }
     LaunchedEffect(ottKey, ottStartFromBeginning, initialOttResumePositionMs) {
-        ottResume.resetForTitle(ottKey)
-        if (ottItem != null) {
-            if (ottStartFromBeginning) {
-                ottResume.clearPosition()
+        val item = ottItem ?: return@LaunchedEffect
+        val key = ottKey ?: return@LaunchedEffect
+        val store = ottProgressStore ?: return@LaunchedEffect
+        val init = ottResume.initializeForEntry(
+            ottKey = key,
+            consumedKey = consumedOttInitKey,
+            startFromBeginning = ottStartFromBeginning,
+            initialResumePositionMs = initialOttResumePositionMs,
+            loadStoredResumePositionMs = { store.getResumePositionMs(item) },
+        )
+        if (init.initialized) {
+            consumedOttInitKey = key
+            if (init.shouldPersistForceReset) {
                 persistOttProgress(0L, 0L, isSeekable = true, forceReset = true)
-            } else if (ottResume.positionMs <= 0L) {
-                val initPos = initialOttResumePositionMs.takeIf { it > 0L }
-                    ?: ottProgressStore.getResumePositionMs(ottItem)
-                if (initPos > 0L) {
-                    ottResume.capture(ottKey, initPos, isSeekable = true, hasEnded = false)
-                }
             }
             savedOttTitleId = ottResume.titleId
             savedOttPositionMs = ottResume.positionMs
             ottSeekable = false
             ottResolvedTokenState.value = false
-            val savedLang = preferredOttAudioLanguage?.takeIf { it.isNotBlank() }
-                ?: ottProgressStore.getSavedAudioLanguage(ottItem)
-            if (!savedLang.isNullOrBlank()) language = savedLang
         }
+        val savedLang = preferredOttAudioLanguage?.takeIf { it.isNotBlank() }
+            ?: store.getSavedAudioLanguage(item)
+        if (!savedLang.isNullOrBlank()) language = savedLang
     }
     // Lightweight in-memory checkpoint during active seekable OTT playback so sudden network drops
     // cannot lose the last valid position before an error or stop resets exoPlayer.currentPosition.
@@ -601,13 +613,15 @@ fun TvPlayerScreen(
                 // Offer only tracks the device can play, unless none are (then offer all, so the
                 // language never looks "missing"; the log above says which codec failed).
                 audioTracks = opts.filter { it.supported }.ifEmpty { opts }
-                if (ottItem != null && audioTracks.isNotEmpty()) {
+                val store = ottProgressStore
+                val persistScope = ottPersistScope
+                if (ottItem != null && store != null && persistScope != null && audioTracks.isNotEmpty()) {
                     val codes = audioTracks.mapNotNull { it.language?.takeIf(String::isNotBlank) }
                     if (codes.isNotEmpty()) {
                         val learned = com.fenyx.jtv.data.OttRepository.normalizeMedia3AudioLanguages(codes)
                         if (learned.isNotEmpty()) {
-                            ottPersistScope.launch {
-                                ottProgressStore.recordLearnedLanguages(ottItem, learned, expectedGeneration = ottPersistGen)
+                            persistScope.launch {
+                                store.recordLearnedLanguages(ottItem, learned, expectedGeneration = ottPersistGen)
                             }
                         }
                     }
@@ -878,7 +892,7 @@ fun TvPlayerScreen(
                         val playback = ottRes.data
                         val streamData = playback.streamData
                         val finalUrl = streamData.streamUrl
-                        tokenHolder.set(com.fenyx.jtv.data.JioApiClient.extractHdneaToken(finalUrl))
+                        tokenHolder.set(com.fenyx.jtv.data.OttRepository.extractOttHdneaToken(finalUrl))
                         streamBase.set(finalUrl.substringBefore('?'))
                         val effectiveSeekable = playback.isVod || ottResume.positionMs > 0L
                         ottSeekable = effectiveSeekable
@@ -1126,11 +1140,7 @@ fun TvPlayerScreen(
                 zap.via = streamData.via
 
                 // Seed the token holder so the ResolvingDataSource and refresh loop have the current token.
-                // Keep custom-playlist Cookie headers untouched (never rewrite or inject Jio tokens).
-                tokenHolder.set(
-                    if (com.fenyx.jtv.data.CustomPlaylist.isCustom(ch.channelNumber)) ""
-                    else com.fenyx.jtv.data.JioApiClient.extractHdneaToken(finalUrl)
-                )
+                tokenHolder.set(com.fenyx.jtv.data.JioApiClient.extractHdneaToken(finalUrl))
                 streamBase.set(finalUrl.substringBefore('?'))
                 vodItem = cu == null && isScheduleFileUrl(finalUrl)
                 replayEnded = false
@@ -1359,7 +1369,7 @@ fun TvPlayerScreen(
                             is com.fenyx.jtv.data.OttResult.Failure -> Result.failure(Exception("OTT refresh error"))
                         }
                     }
-                    res.getOrNull()?.let { com.fenyx.jtv.data.JioApiClient.extractHdneaToken(it.streamUrl) }
+                    res.getOrNull()?.let { com.fenyx.jtv.data.OttRepository.extractOttHdneaToken(it.streamUrl) }
                 },
                 onTokenUpdated = { newToken ->
                     tokenHolder.set(newToken)
@@ -3055,12 +3065,21 @@ private fun jioTokenDataSourceFactory(
         dataSpec.withRequestHeaders(cleaned)
     } else {
         var spec = dataSpec
-        val rewritten = com.fenyx.jtv.data.JioApiClient.rewriteHdneaQueryParam(uriStr, t)
-        if (rewritten != uriStr) {
-            spec = spec.withUri(android.net.Uri.parse(rewritten))
-        }
         val headers = HashMap(spec.httpRequestHeaders)
-        headers["Cookie"] = "__hdnea__=$t"
+        if (ott) {
+            val rewritten = com.fenyx.jtv.data.OttRepository.rewriteOttHdneaQueryParam(uriStr, t)
+            if (rewritten != uriStr) {
+                spec = spec.withUri(android.net.Uri.parse(rewritten))
+            }
+            headers["Cookie"] = "__hdnea__=$t"
+        } else {
+            val marker = "__hdnea__="
+            val i = uriStr.indexOf(marker)
+            if (i >= 0) {
+                spec = spec.withUri(android.net.Uri.parse(uriStr.substring(0, i) + marker + t))
+            }
+            headers["Cookie"] = marker + t
+        }
         spec.withRequestHeaders(headers)
     }
 }

@@ -483,6 +483,14 @@ object OttRepository {
         }
 
         return deduplicateInFlight(gen, "providers") {
+            if (!forceRefresh) {
+                synchronized(cacheLock) {
+                    val cached = providersCache
+                    if (cached != null && cached.accountKey == accountKey && nowMs - cached.timestampMs < PROVIDERS_TTL_MS) {
+                        return@deduplicateInFlight OttResult.Success(cached.value, fromCache = true)
+                    }
+                }
+            }
             val priorSnapshot = synchronized(cacheLock) {
                 providersCache?.takeIf { it.accountKey == accountKey }
             } ?: readProvidersDisk(cacheDir, accountKey)
@@ -703,6 +711,14 @@ object OttRepository {
         }
 
         return deduplicateInFlight(gen, "filters:$cleanId") {
+            if (!forceRefresh) {
+                synchronized(cacheLock) {
+                    val cached = filterCache[cleanId]
+                    if (cached != null && cached.accountKey == accountKey && nowMs - cached.timestampMs < FILTER_TTL_MS) {
+                        return@deduplicateInFlight OttResult.Success(cached.value)
+                    }
+                }
+            }
             val url = "$PROVIDER_DIR_URL?providerId=${URLEncoder.encode(cleanId, "UTF-8")}"
             val res = executeGetWithAuth(authCoordinator, transport, url) { a -> buildProviderConfigHeaders(a) }
             when (res) {
@@ -825,18 +841,32 @@ object OttRepository {
                     return OttResult.Success(cached.value)
                 }
             }
-            withContext(Dispatchers.IO) { readCatalogDisk(cacheDir, accountKey, cacheKey) }?.let { disk ->
-                if (nowMs - disk.timestampMs < CATALOG_TTL_MS) {
+            val disk = if (cacheDir != null) {
+                withContext(Dispatchers.IO) { readCatalogDisk(cacheDir, accountKey, cacheKey) }
+            } else {
+                null
+            }
+            disk?.let {
+                if (nowMs - it.timestampMs < CATALOG_TTL_MS) {
                     synchronized(cacheLock) {
-                        if (isGenerationCurrent(accountKey, gen)) catalogCache[cacheKey] = disk
+                        if (isGenerationCurrent(accountKey, gen)) catalogCache[cacheKey] = it
                     }
                     logDiag("stage=catalog_cache hit=disk providerId=$cleanId page=$safePage")
-                    return OttResult.Success(disk.value)
+                    return OttResult.Success(it.value)
                 }
             }
         }
 
         return deduplicateInFlight(gen, "catalog:$cacheKey") {
+            if (!forceRefresh) {
+                synchronized(cacheLock) {
+                    val cached = catalogCache[cacheKey]
+                    if (cached != null && cached.accountKey == accountKey && nowMs - cached.timestampMs < CATALOG_TTL_MS) {
+                        logDiag("stage=catalog_cache hit=mem_post_lock providerId=$cleanId page=$safePage")
+                        return@deduplicateInFlight OttResult.Success(cached.value)
+                    }
+                }
+            }
             val active = activeRequestCount.incrementAndGet()
             maxConcurrentRequests.updateAndGet { prev -> maxOf(prev, active) }
             val startMs = safeElapsedMs()
@@ -871,7 +901,9 @@ object OttRepository {
                     }
                     catalogCache[cacheKey] = entry
                 }
-                withContext(Dispatchers.IO) { writeCatalogDisk(cacheDir, accountKey, cacheKey, entry) }
+                if (cacheDir != null) {
+                    withContext(Dispatchers.IO) { writeCatalogDisk(cacheDir, accountKey, cacheKey, entry) }
+                }
                 val elapsed = (safeElapsedMs() - startMs).coerceAtLeast(0L)
                 val movieCount = parsedPage.items.count { classifyContentKind(it) == OttContentKind.MOVIE }
                 val showCount = parsedPage.items.count { classifyContentKind(it) == OttContentKind.SHOW }
@@ -2843,8 +2875,28 @@ object OttRepository {
         else -> "other"
     }
 
+    private val OTT_HDNEA_PARAM_REGEX = Regex("(?:^|[?&])(__hdnea__|hdnea)=([^&#]*)")
+
+    /**
+     * Returns the value of the `__hdnea__` or `hdnea` query parameter (Akamai CDN token) from an
+     * OTT stream URL, or "" if absent. Stops at `&` or `#` so trailing parameters are never swallowed.
+     */
+    internal fun extractOttHdneaToken(url: String): String {
+        val m = OTT_HDNEA_PARAM_REGEX.find(url) ?: return ""
+        return m.groupValues[2].takeIf { it.isNotBlank() } ?: ""
+    }
+
+    /** Rewrites an existing `__hdnea__=` or `hdnea=` query parameter value without altering other params. */
+    internal fun rewriteOttHdneaQueryParam(url: String, newToken: String): String {
+        if (newToken.isBlank()) return url
+        val m = OTT_HDNEA_PARAM_REGEX.find(url) ?: return url
+        val valueStart = m.groups[2]?.range?.first ?: return url
+        val valueEnd = m.groups[2]?.range?.last?.plus(1) ?: return url
+        return url.substring(0, valueStart) + newToken + url.substring(valueEnd)
+    }
+
     private fun extractHdneaParam(url: String): String? =
-        JioApiClient.extractHdneaToken(url).takeIf { it.isNotBlank() }
+        extractOttHdneaToken(url).takeIf { it.isNotBlank() }
 
     private fun appendHdneaIfMissing(url: String, hdnea: String): String {
         if (hdnea.isEmpty() || url.contains("hdnea=") || url.contains("__hdnea__=")) return url

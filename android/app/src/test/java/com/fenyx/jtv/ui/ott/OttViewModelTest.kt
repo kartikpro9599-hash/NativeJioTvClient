@@ -626,4 +626,62 @@ class OttViewModelTest {
         assertEquals("900300", controller.state.value.selectedProvider?.contentProviderId)
         assertNull(controller.state.value.error)
     }
+
+    @Test
+    fun accountSwitchAndDisableAfterBrowsing_cancelJobsClearCacheAndStayIdle() = runTest(testDispatcher) {
+        val p1 = OttProvider("Z1", "200", "Provider One", null, emptyList(), OttEntitlementStatus.CONFIRMED_ACTIVE)
+        var catalogCancelled = false
+        var cacheClears = 0
+        var providerCalls = 0
+
+        val source = object : OttDataSource {
+            override suspend fun fetchProviders(): OttResult<List<OttProvider>> {
+                providerCalls++
+                return OttResult.Success(listOf(p1))
+            }
+            override suspend fun fetchProviderFilters(contentProviderId: String) = OttResult.Success(emptyList<OttFilterGroup>())
+            override suspend fun fetchCatalogPage(
+                contentProviderId: String,
+                page: Int,
+                limit: Int,
+                selectedFilters: Map<String, String>,
+            ): OttResult<OttCatalogPage> {
+                try {
+                    delay(1_000)
+                    return OttResult.Success(OttCatalogPage(contentProviderId, page, limit, listOf(item("1")), 0, false))
+                } catch (ce: kotlinx.coroutines.CancellationException) {
+                    catalogCancelled = true
+                    throw ce
+                }
+            }
+            override fun clearCache() { cacheClears++ }
+        }
+
+        val controller = OttController(source, this, initialAvailable = true)
+        controller.setAccountKey("acct-1")
+        controller.loadProviders()
+        runCurrent()
+        assertTrue(controller.state.value.isLoadingCatalog)
+
+        // Switching account cancels active job, clears cache & old state, then reloads for the new account
+        controller.setAccountKey("acct-2")
+        controller.onAccountChanged()
+        assertTrue(controller.state.value.providers.isEmpty())
+        assertTrue(controller.state.value.isLoadingProviders)
+        assertEquals(1, cacheClears)
+        advanceUntilIdle()
+        assertTrue(catalogCancelled)
+        assertEquals(2, providerCalls)
+        assertEquals(listOf(p1), controller.state.value.providers)
+
+        // Disabling after browsing cancels/resets and keeps subsequent calls idle
+        val callsBeforeDisable = providerCalls
+        controller.setAvailable(false)
+        controller.loadProvidersIfNeeded()
+        controller.loadProviders()
+        advanceUntilIdle()
+        assertFalse(controller.isAvailableFlow.value)
+        assertEquals(callsBeforeDisable, providerCalls)
+        assertEquals(OttUiState(), controller.state.value)
+    }
 }
