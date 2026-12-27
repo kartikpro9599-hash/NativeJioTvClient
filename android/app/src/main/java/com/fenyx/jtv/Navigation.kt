@@ -256,6 +256,7 @@ fun MainNavigation() {
         ottLifecycle.value = plan.next
         if (plan.clearRepoCaches) {
             com.fenyx.jtv.data.OttRepository.clearAccountCache(context)
+            com.fenyx.jtv.data.OttContentMetadataRepository.clearAccountCache(context)
         }
         if (plan.clearProgressMemory) {
             com.fenyx.jtv.data.OttWatchProgressStore.get(context).clearActiveAccountMemory()

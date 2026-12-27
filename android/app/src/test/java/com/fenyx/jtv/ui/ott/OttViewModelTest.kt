@@ -306,6 +306,9 @@ class OttViewModelTest {
         assertEquals(2, st.sections.size)
         assertEquals(listOf("m1", "m2"), st.sections[0].items.map { it.id })
 
+        val related = controller.moreLikeThisFor(movie1)
+        assertEquals(listOf("m2"), related.map { it.id })
+
         controller.openViewAll(st.sections[0])
         advanceUntilIdle()
         assertEquals("Action", controller.state.value.viewAllSection?.title)
