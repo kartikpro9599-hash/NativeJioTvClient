@@ -32,6 +32,20 @@
     <string name="ott_not_directly_playable">ज़रूरी प्लेबैक जानकारी उपलब्ध न होने से यह सामग्री सीधे नहीं चल सकती।</string>
     <string name="ott_starting">शुरू हो रहा है…</string>
     <string name="ott_watch_now">अभी देखें</string>
+    <string name="ott_audio_languages">ऑडियो भाषाएँ</string>
+    <string name="ott_audio_during_playback">प्लेबैक के दौरान ऑडियो भाषाएँ उपलब्ध होंगी</string>
+    <string name="ott_audio_original">%1$s (मूल)</string>
+    <plurals name="ott_languages_count">
+        <item quantity="one">%1$d भाषा</item>
+        <item quantity="other">%1$d भाषाएँ</item>
+    </plurals>
+    <string name="ott_continue_watching">देखना जारी रखें</string>
+    <string name="ott_resume_from">%1$s से जारी रखें</string>
+    <string name="ott_play_from_beginning">शुरू से चलाएँ</string>
+    <string name="ott_remove_from_continue">हटाएँ</string>
+    <string name="ott_watched_remaining">%1$s देखा · %2$s बाकी</string>
+    <string name="ott_watched_only">%1$s देखा</string>
+    <string name="ott_remaining_short">%1$s बाकी</string>
 
     <string name="ott_err_check_connection_retry">अपना कनेक्शन जाँचें या फिर कोशिश करें।</string>
     <string name="ott_err_auth_expired">सत्र समाप्त हो गया है। कृपया रीफ़्रेश करें या फिर से साइन इन करें।</string>

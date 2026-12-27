@@ -187,54 +187,67 @@ class OttOptInTest {
         // 1. Cold start with OTT disabled: startup does not block on ottEnabled, zero OTT side effects
         assertTrue(isOttStartupBlocked(jioEnabled = null))
         assertFalse(isOttStartupBlocked(jioEnabled = true))
-        val coldDisabled = planOttLifecycle(OttLifecycleSnapshot(), jioEnabled = true, ottEnabled = false, "acctA:u1:1")
+        val coldDisabled = planOttLifecycle(OttLifecycleSnapshot(), jioEnabled = true, ottEnabled = false, "acctA", "acctA:u1:1")
         assertFalse(coldDisabled.next.active)
+        assertFalse(coldDisabled.next.progressStoreInitialized)
+        assertNull(coldDisabled.setActiveAccount)
+        assertFalse(coldDisabled.clearProgressMemory)
         assertFalse(coldDisabled.clearRepoCaches)
         assertFalse(coldDisabled.disposeViewModel)
 
-        // 2. Cold start with OTT enabled: activates once prefs are loaded
-        val coldEnabled = planOttLifecycle(OttLifecycleSnapshot(), jioEnabled = true, ottEnabled = true, "acctA:u1:1")
+        // 2. Cold start with OTT enabled: initializes active account once prefs are loaded
+        val coldEnabled = planOttLifecycle(OttLifecycleSnapshot(), jioEnabled = true, ottEnabled = true, "acctA", "acctA:u1:1")
         assertTrue(coldEnabled.next.active)
+        assertEquals("acctA", coldEnabled.setActiveAccount)
+        assertFalse(coldEnabled.clearProgressMemory)
         assertFalse(coldEnabled.clearRepoCaches)
         assertFalse(coldEnabled.disposeViewModel)
 
         // 3. Existing install without OTT preference: defaults to disabled, no OTT init
         assertFalse(isOttVisible(jioEnabled = true, ottEnabled = null))
-        val upgradeLoading = planOttLifecycle(OttLifecycleSnapshot(), jioEnabled = true, ottEnabled = null, "acctA:u1:1")
+        val upgradeLoading = planOttLifecycle(OttLifecycleSnapshot(), jioEnabled = true, ottEnabled = null, "acctA", "acctA:u1:1")
         assertFalse(upgradeLoading.next.active)
+        assertNull(upgradeLoading.setActiveAccount)
+        assertFalse(upgradeLoading.clearProgressMemory)
         assertFalse(upgradeLoading.clearRepoCaches)
         assertFalse(upgradeLoading.disposeViewModel)
 
         // 4. JioTV disabled with OTT preference enabled: stays disabled and strips restored OTT entries
-        val jioOff = planOttLifecycle(OttLifecycleSnapshot(), jioEnabled = false, ottEnabled = true, "acctA:u1:1")
+        val jioOff = planOttLifecycle(OttLifecycleSnapshot(), jioEnabled = false, ottEnabled = true, "acctA", "acctA:u1:1")
         assertFalse(jioOff.next.active)
+        assertNull(jioOff.setActiveAccount)
         assertEquals(listOf(Main), sanitizeOttBackStackIfKnown(restoredStack, jioEnabled = false, ottEnabled = true))
 
         // 5. Enable OTT during session: activates cleanly from inactive state
-        val enabledMidSession = planOttLifecycle(coldDisabled.next, jioEnabled = true, ottEnabled = true, "acctA:u1:1")
+        val enabledMidSession = planOttLifecycle(coldDisabled.next, jioEnabled = true, ottEnabled = true, "acctA", "acctA:u1:1")
         assertTrue(enabledMidSession.next.active)
+        assertEquals("acctA", enabledMidSession.setActiveAccount)
         assertFalse(enabledMidSession.disposeViewModel)
 
-        // 6. Disable OTT after browsing: disposes ViewModel, leaves stack safe
-        val disabledAfterBrowse = planOttLifecycle(enabledMidSession.next, jioEnabled = true, ottEnabled = false, "acctA:u1:1")
+        // 6. Disable OTT after browsing: disposes ViewModel & clears in-memory progress, leaves stack safe
+        val disabledAfterBrowse = planOttLifecycle(enabledMidSession.next, jioEnabled = true, ottEnabled = false, "acctA", "acctA:u1:1")
         assertFalse(disabledAfterBrowse.next.active)
+        assertTrue(disabledAfterBrowse.clearProgressMemory)
         assertFalse(disabledAfterBrowse.clearRepoCaches)
         assertTrue(disabledAfterBrowse.disposeViewModel)
         assertEquals(listOf(Main), sanitizeOttBackStackIfKnown(restoredStack, jioEnabled = true, ottEnabled = false))
 
         // 7. Logout and account switching
-        val switchedAccount = planOttLifecycle(enabledMidSession.next, jioEnabled = true, ottEnabled = true, "acctB:u2:2")
+        val switchedAccount = planOttLifecycle(enabledMidSession.next, jioEnabled = true, ottEnabled = true, "acctB", "acctB:u2:2")
         assertTrue(switchedAccount.next.active)
+        assertEquals("acctB", switchedAccount.setActiveAccount)
         assertTrue(switchedAccount.clearRepoCaches)
         assertTrue(switchedAccount.disposeViewModel)
 
-        val loggedOut = planOttLifecycle(switchedAccount.next, jioEnabled = true, ottEnabled = true, null)
+        val loggedOut = planOttLifecycle(switchedAccount.next, jioEnabled = true, ottEnabled = true, null, null)
         assertFalse(loggedOut.next.active)
+        assertTrue(loggedOut.clearProgressMemory)
         assertTrue(loggedOut.clearRepoCaches)
         assertTrue(loggedOut.disposeViewModel)
 
-        val loggedOutWhilePrefsNull = planOttLifecycle(enabledMidSession.next, jioEnabled = true, ottEnabled = null, null)
+        val loggedOutWhilePrefsNull = planOttLifecycle(enabledMidSession.next, jioEnabled = true, ottEnabled = null, null, null)
         assertFalse(loggedOutWhilePrefsNull.next.active)
+        assertTrue(loggedOutWhilePrefsNull.clearProgressMemory)
         assertTrue(loggedOutWhilePrefsNull.clearRepoCaches)
         assertTrue(loggedOutWhilePrefsNull.disposeViewModel)
 
@@ -246,6 +259,8 @@ class OttOptInTest {
 
         // 9. Live TV playback without initializing OTT storage: cold disabled + Live route never touches OTT
         assertFalse(isOttVisible(jioEnabled = true, ottEnabled = false))
+        assertFalse(coldDisabled.next.progressStoreInitialized)
+        assertNull(coldDisabled.setActiveAccount)
         assertFalse(coldDisabled.disposeViewModel)
     }
 

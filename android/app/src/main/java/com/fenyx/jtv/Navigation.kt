@@ -117,11 +117,15 @@ internal fun isOttStartupBlocked(jioEnabled: Boolean?): Boolean =
 
 internal data class OttLifecycleSnapshot(
     val active: Boolean = false,
+    val progressStoreInitialized: Boolean = false,
+    val progressAccountKey: String? = null,
     val sessionAccountKey: String? = null,
 )
 
 internal data class OttLifecyclePlan(
     val next: OttLifecycleSnapshot,
+    val setActiveAccount: String? = null,
+    val clearProgressMemory: Boolean = false,
     val clearRepoCaches: Boolean = false,
     val disposeViewModel: Boolean = false,
 )
@@ -130,16 +134,24 @@ internal fun planOttLifecycle(
     previous: OttLifecycleSnapshot,
     jioEnabled: Boolean?,
     ottEnabled: Boolean?,
+    progressAccountKey: String?,
     sessionAccountKey: String?,
 ): OttLifecyclePlan {
     val active = isOttVisible(jioEnabled, ottEnabled) && sessionAccountKey != null
     if (active) {
         val accountChanged = previous.sessionAccountKey != null && previous.sessionAccountKey != sessionAccountKey
+        val shouldSetAccount = progressAccountKey != null &&
+            (!previous.progressStoreInitialized || previous.progressAccountKey != progressAccountKey)
+        val shouldClearProgress = progressAccountKey == null && previous.progressStoreInitialized
         return OttLifecyclePlan(
             next = OttLifecycleSnapshot(
                 active = true,
+                progressStoreInitialized = progressAccountKey != null,
+                progressAccountKey = progressAccountKey,
                 sessionAccountKey = sessionAccountKey,
             ),
+            setActiveAccount = if (shouldSetAccount) progressAccountKey else null,
+            clearProgressMemory = shouldClearProgress,
             clearRepoCaches = accountChanged,
             disposeViewModel = accountChanged,
         )
@@ -149,6 +161,7 @@ internal fun planOttLifecycle(
         if (sessionAccountKey == null && previous.active) {
             return OttLifecyclePlan(
                 next = OttLifecycleSnapshot(),
+                clearProgressMemory = previous.progressStoreInitialized,
                 clearRepoCaches = true,
                 disposeViewModel = true,
             )
@@ -158,6 +171,7 @@ internal fun planOttLifecycle(
     val wasActive = previous.active
     return OttLifecyclePlan(
         next = OttLifecycleSnapshot(),
+        clearProgressMemory = previous.progressStoreInitialized,
         clearRepoCaches = wasActive && sessionAccountKey == null,
         disposeViewModel = wasActive,
     )
@@ -219,6 +233,7 @@ fun MainNavigation() {
     val scope = androidx.compose.runtime.rememberCoroutineScope()
     val mainViewModel: MainViewModel = viewModel()
     val ottSessionAccountKey = authData?.let { "${it.crmid}:${it.uniqueId}:${it.userId}" }
+    val ottProgressAccountKey = authData?.let { it.crmid.takeIf(String::isNotBlank) ?: it.userId }
     val ottActive = ottVisible && ottSessionAccountKey != null
     // Scoped owner so disabling OTT or switching/clearing accounts disposes OttViewModel and cancels its collectors/jobs.
     val ottVmOwner = remember(ottActive, ottSessionAccountKey) {
@@ -230,16 +245,23 @@ fun MainNavigation() {
         onDispose { ottVmOwner?.viewModelStore?.clear() }
     }
     val ottLifecycle = remember { mutableStateOf(OttLifecycleSnapshot()) }
-    androidx.compose.runtime.LaunchedEffect(jioEnabled, ottEnabled, ottSessionAccountKey) {
+    androidx.compose.runtime.LaunchedEffect(jioEnabled, ottEnabled, ottProgressAccountKey, ottSessionAccountKey) {
         val plan = planOttLifecycle(
             previous = ottLifecycle.value,
             jioEnabled = jioEnabled,
             ottEnabled = ottEnabled,
+            progressAccountKey = ottProgressAccountKey,
             sessionAccountKey = ottSessionAccountKey,
         )
         ottLifecycle.value = plan.next
         if (plan.clearRepoCaches) {
             com.fenyx.jtv.data.OttRepository.clearAccountCache(context)
+        }
+        if (plan.clearProgressMemory) {
+            com.fenyx.jtv.data.OttWatchProgressStore.get(context).clearActiveAccountMemory()
+        }
+        plan.setActiveAccount?.let { key ->
+            com.fenyx.jtv.data.OttWatchProgressStore.get(context).setActiveAccount(key)
         }
         sanitizeOttBackStackIfKnown(backStack, jioEnabled, ottEnabled)?.let { cleaned ->
             if (cleaned != backStack.toList()) {
@@ -565,7 +587,7 @@ fun MainNavigation() {
                             com.fenyx.jtv.ui.ott.OttCatalogScreen(
                                 onTab = onTab,
                                 onBack = pop,
-                                onPlayItem = { item ->
+                                onPlayItem = { item, audioLang, startFromBeginning, resumePosMs ->
                                     if (!isTv) session.value = null
                                     if (backStack.lastOrNull() !is OttPlayer) {
                                         backStack.add(
@@ -581,6 +603,9 @@ fun MainNavigation() {
                                                 contentId = item.contentId,
                                                 subCategoryId = item.subCategoryId,
                                                 clickElapsedMs = android.os.SystemClock.elapsedRealtime(),
+                                                preferredAudioLanguage = audioLang,
+                                                startFromBeginning = startFromBeginning,
+                                                resumePositionMs = resumePosMs,
                                             )
                                         )
                                     }
@@ -648,6 +673,9 @@ fun MainNavigation() {
                             onSettings = { backStack.add(Settings) },
                             isActive = backStack.lastOrNull() == ottArgs,
                             ottItem = item,
+                            preferredOttAudioLanguage = ottArgs.preferredAudioLanguage,
+                            ottStartFromBeginning = ottArgs.startFromBeginning,
+                            initialOttResumePositionMs = ottArgs.resumePositionMs,
                         )
                     }
                 }

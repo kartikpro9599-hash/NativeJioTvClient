@@ -32,6 +32,20 @@
     <string name="ott_not_directly_playable">This item cannot be played directly because required playback identifiers are unavailable.</string>
     <string name="ott_starting">Starting…</string>
     <string name="ott_watch_now">Watch Now</string>
+    <string name="ott_audio_languages">Audio Languages</string>
+    <string name="ott_audio_during_playback">Audio languages available during playback</string>
+    <string name="ott_audio_original">%1$s (Original)</string>
+    <plurals name="ott_languages_count">
+        <item quantity="one">%1$d Language</item>
+        <item quantity="other">%1$d Languages</item>
+    </plurals>
+    <string name="ott_continue_watching">Continue Watching</string>
+    <string name="ott_resume_from">Resume from %1$s</string>
+    <string name="ott_play_from_beginning">Play from beginning</string>
+    <string name="ott_remove_from_continue">Remove</string>
+    <string name="ott_watched_remaining">%1$s watched · %2$s remaining</string>
+    <string name="ott_watched_only">%1$s watched</string>
+    <string name="ott_remaining_short">%1$s left</string>
 
     <string name="ott_err_check_connection_retry">Check your connection or retry.</string>
     <string name="ott_err_auth_expired">Session expired. Please refresh or sign in again.</string>

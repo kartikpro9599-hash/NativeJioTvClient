@@ -109,11 +109,14 @@ fun OttCatalogScreen(
     onTab: (PhoneTab) -> Unit,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
-    onPlayItem: (OttCatalogItem) -> Unit = {},
+    onPlayItem: (OttCatalogItem, String?, Boolean, Long) -> Unit = { _, _, _, _ -> },
     ottViewModel: OttViewModel = viewModel(),
 ) {
     val state by ottViewModel.state.collectAsState()
     val isAvailable by ottViewModel.isAvailable.collectAsState()
+    val progressContext = LocalContext.current
+    val progressStore = remember(progressContext) { com.fenyx.jtv.data.OttWatchProgressStore.get(progressContext) }
+    val continueWatching by progressStore.entries.collectAsState()
     val c = Jtv.colors
     val tv = Jtv.isTv
     var activeFilterDialog by remember { mutableStateOf<OttFilterGroup?>(null) }
@@ -438,6 +441,25 @@ fun OttCatalogScreen(
                                 contentPadding = PaddingValues(bottom = 16.dp),
                                 verticalArrangement = Arrangement.spacedBy(16.dp),
                             ) {
+                                if (continueWatching.isNotEmpty()) {
+                                    item(key = "continue_watching") {
+                                        ContinueWatchingRow(
+                                            entries = continueWatching,
+                                            cardWidth = if (tv) 160.dp else 148.dp,
+                                            onResume = { entry ->
+                                                onPlayItem(
+                                                    entry.toCatalogItem(),
+                                                    entry.selectedAudioLanguage,
+                                                    false,
+                                                    entry.positionMs,
+                                                )
+                                            },
+                                            onRemove = { entry ->
+                                                progressStore.remove(entry.compositeKey)
+                                            },
+                                        )
+                                    }
+                                }
                                 items(state.sections, key = { it.id }) { section ->
                                     OttSectionRow(
                                         section = section,
@@ -511,12 +533,14 @@ fun OttCatalogScreen(
             }
         }
 
-        // Functional content details overlay (Core)
+        // Functional content details overlay with Watch History & Audio Languages
         state.selectedItem?.let { item ->
             OttDetailsOverlay(
                 item = item,
                 provider = state.selectedProvider,
-                onWatchNow = { onPlayItem(item) },
+                savedProgress = progressStore.getEntry(item),
+                learnedLanguages = progressStore.getLearnedLanguages(item),
+                onWatchNow = { lang, fromBeginning, resumeMs -> onPlayItem(item, lang, fromBeginning, resumeMs) },
                 onBack = {
                     ottViewModel.closeDetails()
                     runCatching { restoreItemRequester.requestFocus() }
@@ -932,16 +956,134 @@ internal fun CatalogArtworkCard(
 }
 
 @Composable
+private fun ContinueWatchingRow(
+    entries: List<com.fenyx.jtv.data.OttWatchProgressEntry>,
+    cardWidth: Dp,
+    onResume: (com.fenyx.jtv.data.OttWatchProgressEntry) -> Unit,
+    onRemove: (com.fenyx.jtv.data.OttWatchProgressEntry) -> Unit,
+) {
+    val c = Jtv.colors
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(
+            stringResource(R.string.ott_continue_watching),
+            style = textStyle(15.sp, FontWeight.Bold),
+            color = c.tx,
+        )
+        LazyRow(
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            contentPadding = PaddingValues(end = 12.dp),
+        ) {
+            items(entries, key = { it.compositeKey }) { entry ->
+                Column(Modifier.width(cardWidth), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    JtvClickable(
+                        onClick = { onResume(entry) },
+                        container = c.s2,
+                        focusedContainer = c.inv,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .aspectRatio(16f / 9f)
+                            .clip(RoundedCornerShape(8.dp))
+                            .border(1.dp, c.line, RoundedCornerShape(8.dp)),
+                    ) { focused ->
+                        Box(Modifier.fillMaxSize()) {
+                            if (!entry.imageUrl.isNullOrBlank()) {
+                                AsyncImage(
+                                    model = entry.imageUrl,
+                                    contentDescription = entry.title,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.fillMaxSize(),
+                                )
+                            }
+                            Box(
+                                Modifier
+                                    .align(Alignment.BottomStart)
+                                    .fillMaxWidth()
+                                    .height(5.dp)
+                                    .background(Color.Black.copy(alpha = 0.65f))
+                            ) {
+                                Box(
+                                    Modifier
+                                        .fillMaxHeight()
+                                        .fillMaxWidth(entry.progressFraction.coerceIn(0.04f, 1f))
+                                        .background(if (focused) c.invTx else c.acc)
+                                )
+                            }
+                        }
+                    }
+                    Text(
+                        entry.title,
+                        style = textStyle(13.sp, FontWeight.SemiBold),
+                        color = c.tx,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        val remText = if (entry.remainingMs > 0L) {
+                            stringResource(R.string.ott_remaining_short, com.fenyx.jtv.data.OttWatchProgressStore.formatDurationShort(entry.remainingMs))
+                        } else {
+                            com.fenyx.jtv.data.OttWatchProgressStore.formatResumeTimestamp(entry.positionMs)
+                        }
+                        Text(
+                            remText,
+                            style = textStyle(11.sp),
+                            color = c.t2,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        JtvClickable(
+                            onClick = { onRemove(entry) },
+                            container = c.s2.copy(alpha = 0.65f),
+                            focusedContainer = c.inv,
+                            modifier = Modifier.heightIn(min = 26.dp).clip(RoundedCornerShape(6.dp)),
+                        ) { focused ->
+                            Text(
+                                stringResource(R.string.ott_remove_from_continue),
+                                style = textStyle(10.sp, FontWeight.SemiBold),
+                                color = if (focused) c.invTx else c.t2,
+                                modifier = Modifier.align(Alignment.Center).padding(horizontal = 8.dp, vertical = 4.dp),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+
+@Composable
 private fun OttDetailsOverlay(
     item: OttCatalogItem,
     provider: OttProvider?,
-    onWatchNow: () -> Unit,
+    savedProgress: com.fenyx.jtv.data.OttWatchProgressEntry?,
+    learnedLanguages: List<com.fenyx.jtv.data.OttAudioLanguage>,
+    onWatchNow: (String?, Boolean, Long) -> Unit,
     onBack: () -> Unit,
 ) {
     val c = Jtv.colors
     val context = LocalContext.current
     val watchRequester = remember { FocusRequester() }
     var launchingPlayback by remember(item.id) { mutableStateOf(false) }
+
+    val verifiedLanguages = remember(item.audioLanguages, learnedLanguages) {
+        (item.audioLanguages + learnedLanguages).distinctBy { it.code.lowercase() }
+    }
+    val eligibleResume = savedProgress?.takeIf {
+        com.fenyx.jtv.data.OttWatchProgressStore.isEligibleForContinueWatching(it)
+    }
+    var selectedAudioLang by remember(item.id, verifiedLanguages, savedProgress?.selectedAudioLanguage) {
+        mutableStateOf(
+            savedProgress?.selectedAudioLanguage?.takeIf { saved ->
+                verifiedLanguages.any { it.code.equals(saved, ignoreCase = true) }
+            } ?: verifiedLanguages.firstOrNull { it.isOriginal }?.code ?: verifiedLanguages.firstOrNull()?.code
+        )
+    }
 
     BackHandler(onBack = onBack)
     LaunchedEffect(item.id) {
@@ -954,6 +1096,9 @@ private fun OttDetailsOverlay(
         item.releaseYear?.takeIf { it.isNotBlank() }?.let(::add)
         item.contentRating?.takeIf { it.isNotBlank() }?.let(::add)
         item.durationText?.takeIf { it.isNotBlank() }?.let(::add)
+        if (verifiedLanguages.size > 1) {
+            add(pluralStringResource(R.plurals.ott_languages_count, verifiedLanguages.size, verifiedLanguages.size))
+        }
         provider?.name?.takeIf { it.isNotBlank() }?.let(::add)
     }
 
@@ -1016,6 +1161,68 @@ private fun OttDetailsOverlay(
                     color = c.t3,
                 )
             }
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    stringResource(R.string.ott_audio_languages),
+                    style = textStyle(12.sp, FontWeight.SemiBold),
+                    color = c.t2,
+                )
+                if (verifiedLanguages.isNotEmpty()) {
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items(verifiedLanguages, key = { it.code }) { lang ->
+                            val selected = selectedAudioLang.equals(lang.code, ignoreCase = true)
+                            val label = if (lang.isOriginal) {
+                                stringResource(R.string.ott_audio_original, lang.label)
+                            } else lang.label
+                            JtvClickable(
+                                onClick = { selectedAudioLang = lang.code },
+                                container = if (selected) c.acc else c.s2,
+                                focusedContainer = c.inv,
+                                shape = RoundedCornerShape(8.dp),
+                                modifier = Modifier.heightIn(min = 40.dp),
+                            ) { focused ->
+                                val fg = when {
+                                    focused -> c.invTx
+                                    selected -> c.accTx
+                                    else -> c.tx
+                                }
+                                Text(
+                                    label,
+                                    style = textStyle(12.sp, if (selected) FontWeight.SemiBold else FontWeight.Medium),
+                                    color = fg,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    Text(
+                        stringResource(R.string.ott_audio_during_playback),
+                        style = textStyle(12.sp),
+                        color = c.t3,
+                    )
+                }
+            }
+            if (eligibleResume != null) {
+                val watchedText = com.fenyx.jtv.data.OttWatchProgressStore.formatDurationShort(eligibleResume.positionMs)
+                val progressText = if (eligibleResume.durationMs > eligibleResume.positionMs) {
+                    val remText = com.fenyx.jtv.data.OttWatchProgressStore.formatDurationShort(
+                        (eligibleResume.durationMs - eligibleResume.positionMs).coerceAtLeast(0L)
+                    )
+                    stringResource(R.string.ott_watched_remaining, watchedText, remText)
+                } else {
+                    stringResource(R.string.ott_watched_only, watchedText)
+                }
+                val fraction = if (eligibleResume.durationMs > 0L) {
+                    (eligibleResume.positionMs.toFloat() / eligibleResume.durationMs.toFloat()).coerceIn(0.02f, 1f)
+                } else 0.05f
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(progressText, style = textStyle(12.sp), color = c.t2)
+                    Box(Modifier.fillMaxWidth(0.75f).height(4.dp).clip(RoundedCornerShape(2.dp)).background(c.s2)) {
+                        Box(Modifier.fillMaxWidth(fraction).fillMaxHeight().background(c.acc))
+                    }
+                }
+            }
             if (!item.isDirectlyPlayable) {
                 Text(
                     stringResource(R.string.ott_not_directly_playable),
@@ -1026,11 +1233,19 @@ private fun OttDetailsOverlay(
             Spacer(Modifier.height(4.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
                 if (item.isDirectlyPlayable) {
+                    val primaryLabel = when {
+                        launchingPlayback -> stringResource(R.string.ott_starting)
+                        eligibleResume != null -> stringResource(
+                            R.string.ott_resume_from,
+                            com.fenyx.jtv.data.OttWatchProgressStore.formatResumeTimestamp(eligibleResume.positionMs),
+                        )
+                        else -> stringResource(R.string.ott_watch_now)
+                    }
                     JtvClickable(
                         onClick = {
                             if (!launchingPlayback) {
                                 launchingPlayback = true
-                                onWatchNow()
+                                onWatchNow(selectedAudioLang, false, eligibleResume?.positionMs ?: -1L)
                             }
                         },
                         container = c.inv,
@@ -1045,10 +1260,28 @@ private fun OttDetailsOverlay(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Icon(Icons.Default.PlayArrow, contentDescription = null, tint = fg, modifier = Modifier.size(18.dp))
+                            Text(primaryLabel, style = textStyle(14.sp, FontWeight.SemiBold), color = fg)
+                        }
+                    }
+                    if (eligibleResume != null) {
+                        JtvClickable(
+                            onClick = {
+                                if (!launchingPlayback) {
+                                    launchingPlayback = true
+                                    onWatchNow(selectedAudioLang, true, -1L)
+                                }
+                            },
+                            container = c.s2,
+                            focusedContainer = c.inv,
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.heightIn(min = 48.dp),
+                        ) { focused ->
+                            val fg = if (focused) c.invTx else c.tx
                             Text(
-                                stringResource(if (launchingPlayback) R.string.ott_starting else R.string.ott_watch_now),
-                                style = textStyle(14.sp, FontWeight.SemiBold),
+                                stringResource(R.string.ott_play_from_beginning),
+                                style = textStyle(14.sp, FontWeight.Medium),
                                 color = fg,
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
                             )
                         }
                     }

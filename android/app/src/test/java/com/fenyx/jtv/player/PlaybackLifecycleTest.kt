@@ -416,4 +416,120 @@ class PlaybackLifecycleTest {
             ),
         )
     }
+
+    @Test
+    fun `play from beginning is consumed once per nav entry and does not clobber checkpoints on reconstruction`() {
+        val key = ottResumeKey("provider-1", "movie-42")!!
+        var storeReads = 0
+
+        // 1. Fresh "Play from beginning" nav entry: clears position & requests forceReset without reading store.
+        val entry1 = OttResumeState(key, 600_000L)
+        val firstInit = entry1.initializeForEntry(
+            ottKey = key,
+            consumedKey = null,
+            startFromBeginning = true,
+            initialResumePositionMs = 600_000L,
+            loadStoredResumePositionMs = { storeReads++; 600_000L },
+        )
+        assertTrue(firstInit.initialized)
+        assertTrue(firstInit.shouldPersistForceReset)
+        assertEquals(C.TIME_UNSET, entry1.positionToRestore(key, isSeekable = true))
+        assertEquals(0, storeReads)
+        val consumedAfterFirst = key
+
+        // 2. Reconstructed before first checkpoint (e.g. error-panel Settings -> Back): no duplicate forceReset.
+        val beforeCheckpoint = OttResumeState(entry1.titleId, entry1.positionMs)
+        val reinitEarly = beforeCheckpoint.initializeForEntry(
+            ottKey = key,
+            consumedKey = consumedAfterFirst,
+            startFromBeginning = true,
+            initialResumePositionMs = 600_000L,
+            loadStoredResumePositionMs = { storeReads++; 600_000L },
+        )
+        assertFalse(reinitEarly.initialized)
+        assertFalse(reinitEarly.shouldPersistForceReset)
+        assertEquals(C.TIME_UNSET, beforeCheckpoint.positionToRestore(key, isSeekable = true))
+        assertEquals(0, storeReads)
+
+        // 3. Playback advances to 12:00, then Settings -> Back / activity recreation keeps 12:00 and skips forceReset.
+        entry1.capture(key, 720_000L, isSeekable = true, hasEnded = false)
+        val reconstructed = OttResumeState(entry1.titleId, entry1.positionMs)
+        val reinitLater = reconstructed.initializeForEntry(
+            ottKey = key,
+            consumedKey = consumedAfterFirst,
+            startFromBeginning = true,
+            initialResumePositionMs = 600_000L,
+            loadStoredResumePositionMs = { storeReads++; 600_000L },
+        )
+        assertFalse(reinitLater.initialized)
+        assertFalse(reinitLater.shouldPersistForceReset)
+        assertEquals(720_000L, reconstructed.positionToRestore(key, isSeekable = true))
+        assertEquals(0, storeReads)
+
+        // 4. Later explicit "Play from beginning" for the same title uses a new nav entry (consumedKey = null).
+        val entry2 = OttResumeState(key, 720_000L)
+        val replayInit = entry2.initializeForEntry(
+            ottKey = key,
+            consumedKey = null,
+            startFromBeginning = true,
+            initialResumePositionMs = 720_000L,
+            loadStoredResumePositionMs = { storeReads++; 720_000L },
+        )
+        assertTrue(replayInit.initialized)
+        assertTrue(replayInit.shouldPersistForceReset)
+        assertEquals(C.TIME_UNSET, entry2.positionToRestore(key, isSeekable = true))
+        assertEquals(0, storeReads)
+    }
+
+    @Test
+    fun `resume entry reconstruction does not reload stale initial position after seek to zero or completion`() {
+        val key = ottResumeKey("provider-1", "show-9")!!
+        var storeReads = 0
+
+        // 1. Fresh Resume seeds from nav-arg initialResumePositionMs.
+        val entry = OttResumeState()
+        val init = entry.initializeForEntry(
+            ottKey = key,
+            consumedKey = null,
+            startFromBeginning = false,
+            initialResumePositionMs = 300_000L,
+            loadStoredResumePositionMs = { storeReads++; 120_000L },
+        )
+        assertTrue(init.initialized)
+        assertFalse(init.shouldPersistForceReset)
+        assertEquals(300_000L, entry.positionToRestore(key, isSeekable = true))
+        assertEquals(0, storeReads)
+
+        // 2. User seeks back to 00:00 (or finishes playback), clearing saved position.
+        entry.recordUserSeek(key, 0L, isSeekable = true)
+        assertEquals(C.TIME_UNSET, entry.positionToRestore(key, isSeekable = true))
+
+        // 3. Reconstruct same nav entry (Settings -> Back / recreation): stale 300_000ms must NOT return.
+        val reconstructed = OttResumeState(entry.titleId, entry.positionMs)
+        val reinit = reconstructed.initializeForEntry(
+            ottKey = key,
+            consumedKey = key,
+            startFromBeginning = false,
+            initialResumePositionMs = 300_000L,
+            loadStoredResumePositionMs = { storeReads++; 300_000L },
+        )
+        assertFalse(reinit.initialized)
+        assertFalse(reinit.shouldPersistForceReset)
+        assertEquals(C.TIME_UNSET, reconstructed.positionToRestore(key, isSeekable = true))
+        assertEquals(0, storeReads)
+
+        // 4. Switching to a different title in-place initializes the new title from stored resume position.
+        val otherKey = ottResumeKey("provider-1", "show-10")!!
+        val switchInit = reconstructed.initializeForEntry(
+            ottKey = otherKey,
+            consumedKey = key,
+            startFromBeginning = false,
+            initialResumePositionMs = -1L,
+            loadStoredResumePositionMs = { storeReads++; 95_000L },
+        )
+        assertTrue(switchInit.initialized)
+        assertFalse(switchInit.shouldPersistForceReset)
+        assertEquals(95_000L, reconstructed.positionToRestore(otherKey, isSeekable = true))
+        assertEquals(1, storeReads)
+    }
 }
