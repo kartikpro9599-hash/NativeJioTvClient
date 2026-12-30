@@ -357,6 +357,7 @@ internal fun ErrorPanel(
     touch: Boolean,
     onAction: (ErrorAction) -> Unit,
     modifier: Modifier = Modifier,
+    extraContent: (@Composable () -> Unit)? = null,
 ) {
     val c = Jtv.colors
     Column(
@@ -380,6 +381,8 @@ internal fun ErrorPanel(
             textAlign = TextAlign.Center, maxLines = 3,
         )
         Spacer(Modifier.height(18.dp))
+        extraContent?.invoke()
+        if (extraContent != null) Spacer(Modifier.height(12.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             JtvButton(
                 errorActionLabel(error.primary), { onAction(error.primary) },

@@ -334,6 +334,8 @@ fun TvPlayerScreen(
         }
     }
     var ottDeadlineExpired by remember { mutableStateOf(false) }
+    var zee5NativeDeepLink by remember(ottItem?.id) { mutableStateOf<String?>(null) }
+    var zee5DeepLink by remember(ottItem?.id) { mutableStateOf<String?>(null) }
     // Manual source override for the currently playing channel ("auto", "jio", "cncverse").
     var serverChoice by remember { mutableStateOf("auto") }
     // Bumping this re-attaches the audio effect (see the buffering watchdog + AudioEnhancer) to kick a
@@ -939,6 +941,8 @@ fun TvPlayerScreen(
                             }
                             is com.fenyx.jtv.data.OttError.PartnerAppRequired -> {
                                 ottSession.retryJob?.cancel()
+                                zee5NativeDeepLink = if (com.fenyx.jtv.data.OttRepository.debugLogging) ottErr.nativeDeepLinkUrl else null
+                                zee5DeepLink = if (com.fenyx.jtv.data.OttRepository.debugLogging) ottErr.deepLinkUrl else null
                                 isBuffering = false
                                 playbackError = PlayerError(R.string.player_err_ott_partner_app, ErrorAction.Back)
                             }
@@ -2671,6 +2675,40 @@ fun TvPlayerScreen(
                 // Page players: over the picture, not the middle of the page (it used to cover the
                 // channel list on phones). Full screen: small, in the middle, clear of the channel card.
                 val errBox = if (pagePlayer) Modifier.videoBox(videoMode) else Modifier.matchParentSize()
+                val showZee5DebugButtons = err.message == R.string.player_err_ott_partner_app &&
+                    com.fenyx.jtv.data.OttRepository.debugLogging &&
+                    (zee5NativeDeepLink != null || zee5DeepLink != null)
+                fun dispatchZee5Link(label: String, rawUrl: String) {
+                    if (!com.fenyx.jtv.data.OttRepository.isValidZee5DeepLink(rawUrl)) {
+                        runCatching { android.util.Log.d("Zee5Diagnostic", "button=$label dispatched=false reason=invalid_uri") }
+                        android.widget.Toast.makeText(context, "Invalid ZEE5 link", android.widget.Toast.LENGTH_SHORT).show()
+                        return
+                    }
+                    val intent = android.content.Intent(
+                        android.content.Intent.ACTION_VIEW,
+                        android.net.Uri.parse(rawUrl),
+                    ).apply {
+                        addCategory(android.content.Intent.CATEGORY_BROWSABLE)
+                        setPackage("com.graymatrix.did")
+                    }
+                    val ok = try {
+                        context.startActivity(intent)
+                        runCatching { android.util.Log.d("Zee5Diagnostic", "button=$label dispatched=true") }
+                        true
+                    } catch (e: android.content.ActivityNotFoundException) {
+                        runCatching { android.util.Log.d("Zee5Diagnostic", "button=$label dispatched=false reason=app_not_installed") }
+                        false
+                    } catch (e: SecurityException) {
+                        runCatching { android.util.Log.d("Zee5Diagnostic", "button=$label dispatched=false reason=security_exception") }
+                        false
+                    } catch (e: Exception) {
+                        runCatching { android.util.Log.d("Zee5Diagnostic", "button=$label dispatched=false reason=${e::class.simpleName}") }
+                        false
+                    }
+                    if (!ok) {
+                        android.widget.Toast.makeText(context, "ZEE5 app not installed or unavailable", android.widget.Toast.LENGTH_SHORT).show()
+                    }
+                }
                 Box(errBox, contentAlignment = Alignment.Center) { ErrorPanel(
                     error = err,
                     channel = currentChannel,
@@ -2686,6 +2724,29 @@ fun TvPlayerScreen(
                         }
                     },
                     modifier = Modifier.padding(8.dp),
+                    extraContent = if (showZee5DebugButtons) {
+                        {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                zee5NativeDeepLink?.let { url ->
+                                    com.fenyx.jtv.ui.components.JtvButton(
+                                        "Play in ZEE5 (Native Deep Link)",
+                                        { dispatchZee5Link("native_deep_link", url) },
+                                        primary = true,
+                                    )
+                                }
+                                zee5DeepLink?.let { url ->
+                                    com.fenyx.jtv.ui.components.JtvButton(
+                                        "Play in ZEE5 (Deep Link)",
+                                        { dispatchZee5Link("deep_link", url) },
+                                        primary = false,
+                                    )
+                                }
+                            }
+                        }
+                    } else null,
                 ) }
             }
 

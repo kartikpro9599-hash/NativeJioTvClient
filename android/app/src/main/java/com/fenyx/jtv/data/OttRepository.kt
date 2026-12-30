@@ -2328,6 +2328,12 @@ object OttRepository {
                                     )
                                 }
                             }
+                            logZee5Diagnostic(
+                                item = item,
+                                httpStatus = res.data.code,
+                                rawJson = res.data.body,
+                                outcome = outcome,
+                            )
                             parsed
                         }
                     }
@@ -2343,6 +2349,59 @@ object OttRepository {
         } catch (ce: CancellationException) {
             logPerf(reqId, "resolve_cancelled", startMs)
             throw ce
+        }
+    }
+
+    private fun logZee5Diagnostic(
+        item: OttCatalogItem,
+        httpStatus: Int,
+        rawJson: String,
+        outcome: OttPlaybackResolution,
+    ) {
+        if (!debugLogging) return
+        val root = parseJsonObject(rawJson) ?: return
+        val algoNumber = root.optIntVal("algoNumber", default = -1)
+        val algoName = root.optString("algoName").orEmpty().filter { it.isLetterOrDigit() || it == '_' || it == '-' || it == ' ' }.trim()
+        val providerName = synchronized(cacheLock) {
+            providersCache?.value?.firstOrNull {
+                it.contentProviderId == item.providerId || it.explicitProviderId == item.providerId
+            }?.name
+        }.orEmpty()
+        val isZee5 = algoNumber == 10 ||
+            algoName.contains("zee", ignoreCase = true) ||
+            providerName.contains("zee", ignoreCase = true)
+        if (!isZee5) return
+
+        val mpdObj = root.optObject("mpd")
+        val m3u8Obj = root.optObject("m3u8")
+        val bitratesObj = root.optObject("bitrates")
+        val mpdBitratesObj = mpdObj?.optObject("bitrates")
+
+        val hasMpd = !firstNonBlank(mpdBitratesObj?.optString("auto"), mpdObj?.optString("auto"), mpdObj?.optString("result")).isNullOrBlank()
+        val hasM3u8 = !firstNonBlank(m3u8Obj?.optString("auto"), m3u8Obj?.optString("result")).isNullOrBlank()
+        val hasBitrates = (bitratesObj != null && bitratesObj.isNotEmpty()) || (mpdBitratesObj != null && mpdBitratesObj.isNotEmpty())
+        val hasNativeDeepLink = !root.optString("nativeDeepLinkUrl").isNullOrBlank()
+        val hasDeepLink = !root.optString("deepLinkUrl").isNullOrBlank()
+        val hasLicenseUrl = !firstNonBlank(root.optString("keyUrl"), mpdObj?.optString("key")).isNullOrBlank()
+        val isDrmFlag = (root["isDRM"] as? Boolean == true) ||
+            root.optString("isDRM").equals("true", ignoreCase = true) ||
+            root.optString("isDRM") == "1"
+        val hasDrm = hasLicenseUrl ||
+            isDrmFlag ||
+            !root.optString("nvAuthorizations", "nv-authorizations").isNullOrBlank() ||
+            !mpdObj?.optString("nvAuthorizations", "nv-authorizations").isNullOrBlank()
+        val safeProvider = providerName.ifBlank { algoName.ifBlank { "unknown" } }
+            .filter { it.isLetterOrDigit() || it == '_' || it == '-' || it == ' ' }.trim()
+
+        runCatching {
+            android.util.Log.d(
+                "Zee5Diagnostic",
+                "http=$httpStatus provider=$safeProvider algoNumber=$algoNumber " +
+                    "hasMpd=$hasMpd hasM3u8=$hasM3u8 hasBitrates=$hasBitrates " +
+                    "hasNativeDeepLink=$hasNativeDeepLink hasDeepLink=$hasDeepLink " +
+                    "hasDrm=$hasDrm hasLicenseUrl=$hasLicenseUrl " +
+                    "resolution=${outcome::class.simpleName}",
+            )
         }
     }
 
@@ -2376,6 +2435,8 @@ object OttRepository {
                 host = outcome.host,
                 hasNativeDeepLink = outcome.hasNativeDeepLink,
                 message = outcome.message,
+                nativeDeepLinkUrl = outcome.nativeDeepLinkUrl,
+                deepLinkUrl = outcome.deepLinkUrl,
             )
         )
         is OttPlaybackResolution.EntitlementDenied -> OttResult.Failure(
@@ -2514,11 +2575,15 @@ object OttRepository {
         val primaryDeepLink = firstNonBlank(nativeDeepLinkRaw, deepLinkRaw)
         if (primaryDeepLink != null) {
             val (scheme, host) = extractSafeSchemeAndHost(primaryDeepLink)
+            val safeNative = nativeDeepLinkRaw?.takeIf { debugLogging && isValidZee5DeepLink(it) }
+            val safeDeep = deepLinkRaw?.takeIf { debugLogging && isValidZee5DeepLink(it) }
             return OttPlaybackResolution.PartnerDeepLink(
                 scheme = scheme,
                 host = host,
                 hasNativeDeepLink = !nativeDeepLinkRaw.isNullOrBlank(),
                 message = "This title requires its official partner app",
+                nativeDeepLinkUrl = safeNative,
+                deepLinkUrl = safeDeep,
             )
         }
 
@@ -2535,6 +2600,18 @@ object OttRepository {
         auth: JioApiClient.AuthData,
         isVod: Boolean,
     ): OttResult<OttPlaybackResult> = outcomeToResult(parsePlaybackOutcome(rawJson, auth, isVod))
+
+    internal fun isValidZee5DeepLink(rawUrl: String?): Boolean {
+        val trimmed = rawUrl?.trim().takeIf { !it.isNullOrEmpty() } ?: return false
+        val uri = runCatching { java.net.URI(trimmed) }.getOrNull() ?: return false
+        val scheme = uri.scheme?.lowercase() ?: return false
+        val host = uri.host?.lowercase()?.trimEnd('.')
+        return when (scheme) {
+            "zee5" -> host.isNullOrBlank() || host == "www.zee5.com" || host == "zee5.com"
+            "https", "http" -> host == "www.zee5.com" || host == "zee5.com" || host == "zee5.onelink.me"
+            else -> false
+        }
+    }
 
     internal fun isTrustedJioCredentialHost(rawUrl: String): Boolean {
         val uri = runCatching { java.net.URI(rawUrl.trim()) }.getOrNull() ?: return false
